@@ -39,6 +39,7 @@ import net.runelite.api.events.VarbitChanged;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
+import net.runelite.client.Notifier;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.EventBus;
@@ -100,6 +101,9 @@ public class MahoganyHomesPlugin extends Plugin
 	@Inject
 	private EventBus eventBus;
 
+	@Inject
+	private Notifier notifier;
+
 	@Provides
 	MahoganyHomesConfig provideConfig(ConfigManager configManager)
 	{
@@ -141,6 +145,8 @@ public class MahoganyHomesPlugin extends Plugin
 	@Getter
 	private int sessionPoints = 0;
 
+	private boolean notifiedInsufficientSupplies = false;
+
 	private Duration pluginTimeoutDuration = Duration.ofMinutes(5);
 
 	@Override
@@ -157,6 +163,7 @@ public class MahoganyHomesPlugin extends Plugin
 		lastChanged = Instant.now();
 		lastCompletedCount = 0;
 		pluginTimeoutDuration = Duration.ofMinutes(config.sessionTimeout());
+		notifiedInsufficientSupplies = false;
 	}
 
 	@Override
@@ -180,6 +187,7 @@ public class MahoganyHomesPlugin extends Plugin
 		numPlanksInInventory = 0;
 		numSteelBarsInInventory = 0;
 		wasTimedOut = false;
+		notifiedInsufficientSupplies = false;
 	}
 
 	@Subscribe
@@ -504,6 +512,7 @@ public class MahoganyHomesPlugin extends Plugin
 			teleportItem = null;
 			numPlanksInInventory = 0;
 			numSteelBarsInInventory = 0;
+			notifiedInsufficientSupplies = false;
 			return;
 		}
 
@@ -527,6 +536,17 @@ public class MahoganyHomesPlugin extends Plugin
 		if (config.highlightTeleports() && client.getLocalPlayer() != null)
 		{
 			clientThread.invoke(this::updateTeleportItem);
+		}
+
+		if (config.notifyOnInsufficientSupplies() && !notifiedInsufficientSupplies)
+		{
+			RequiredMaterials requiredMaterials = h.getRequiredMaterialsByTier().getByTier(contractTier);
+            if (requiredMaterials != null && (numPlanksInInventory < requiredMaterials.MaxPlanks
+												|| numSteelBarsInInventory < requiredMaterials.MaxSteelBars))
+			{
+				notifier.notify(config.insufficientSuppliesNotification(), "Insufficient supplies for current contract!");
+				notifiedInsufficientSupplies = true;
+			}
 		}
 	}
 
@@ -716,7 +736,20 @@ public class MahoganyHomesPlugin extends Plugin
 			return false;
 		}
 
-		return val == 1 || val == 3 || val == 4;
+		return val == HotspotState.NEEDS_REPAIR.getValue()
+				|| val == HotspotState.REMOVE.getValue()
+				|| val == HotspotState.BUILD.getValue();
+	}
+
+	boolean isRepairHotspot(final int varb)
+	{
+		final Integer val = varbMap.get(varb);
+		if (val == null)
+		{
+			return false;
+		}
+
+		return val == HotspotState.NEEDS_REPAIR.getValue();
 	}
 
 	// This check assumes objects are on the same plane as the WorldArea (ignores plane differences)
