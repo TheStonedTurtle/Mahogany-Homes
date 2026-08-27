@@ -25,12 +25,8 @@
 package thestonedturtle.mahoganyhomes;
 
 import java.awt.Color;
-import net.runelite.client.config.Alpha;
-import net.runelite.client.config.Config;
-import net.runelite.client.config.ConfigGroup;
-import net.runelite.client.config.ConfigItem;
-import net.runelite.client.config.ConfigSection;
-import net.runelite.client.config.Range;
+
+import net.runelite.client.config.*;
 
 @ConfigGroup(MahoganyHomesConfig.GROUP_NAME)
 public interface MahoganyHomesConfig extends Config
@@ -112,7 +108,7 @@ public interface MahoganyHomesConfig extends Config
 	@ConfigItem(
 		keyName = "highlightHotspotColor",
 		name = "Building Hotspot Highlight Color",
-		description = "Configures the color the hotspots will be highlighted",
+		description = "Configures the color remove and build hotspots will be highlighted",
 		section = highlightSection,
 		position = 1
 	)
@@ -121,12 +117,48 @@ public interface MahoganyHomesConfig extends Config
 		return new Color(0, 255, 0, 50);
 	}
 
+	@Alpha
+	@ConfigItem(
+			keyName = "hotspotBorderColor",
+			name = "Building Hotspot Border Color",
+			description = "Configures the color of the border around remove and build hotspots",
+			section = highlightSection,
+			position = 2
+	)
+	default Color hotspotBorderColor()
+	{
+		return Color.orange;
+	}
+
+	@Alpha
+	@ConfigItem(
+			keyName = "highlightRepairColor",
+			name = "Repair Hotspot Highlight Color",
+			description = "Configures the color repair hotspots will be highlighted",
+			section = highlightSection,
+			position = 3
+	)
+	default Color highlightRepairColor()
+	{
+		return new Color(0, 255, 0, 50);
+	}
+
+	@Alpha
+	@ConfigItem(
+			keyName = "repairBorderColor",
+			name = "Repair Hotspot Border Color",
+			description = "Configures the color of the border around repair hotspots",
+			section = highlightSection,
+			position = 4
+	)
+	default Color repairBorderColor() { return Color.orange; }
+
 	@ConfigItem(
 		keyName = "highlightStairs",
 		name = "Highlight Stairs",
 		description = "Configures whether or not the stairs will be highlighted",
 		section = highlightSection,
-		position = 2
+		position = 5
 	)
 	default boolean highlightStairs()
 	{
@@ -139,19 +171,29 @@ public interface MahoganyHomesConfig extends Config
 		name = "Stairs Highlight Color",
 		description = "Configures the color the stairs will be highlighted",
 		section = highlightSection,
-		position = 3
+		position = 6
 	)
 	default Color highlightStairsColor()
 	{
 		return new Color(0, 255, 0, 20);
 	}
 
+	@Alpha
+	@ConfigItem(
+			keyName = "stairsBorderColor",
+			name = "Stairs Border Color",
+			description = "Configures the color of the border around stairs",
+			section = highlightSection,
+			position = 7
+	)
+	default Color stairsBorderColor() { return Color.orange; }
+
 	@ConfigItem(
 		keyName = "highlightTeleports",
 		name = "Highlight Teleport Items",
 		description = "Configures whether or not the teleport items will be highlighted",
 		section = highlightSection,
-		position = 4
+		position = 8
 	)
 	default boolean highlightTeleports()
 	{
@@ -164,7 +206,7 @@ public interface MahoganyHomesConfig extends Config
 		name = "Teleport Item Highlight Color",
 		description = "Configures the color your teleports will be highlighted",
 		section = highlightSection,
-		position = 5
+		position = 9
 	)
 	default Color highlightTeleportsColor()
 	{
@@ -231,5 +273,27 @@ public interface MahoganyHomesConfig extends Config
 	default boolean checkSupplies()
 	{
 		return true;
+	}
+
+	@ConfigItem(
+			keyName = "notifyOnInsufficientSupplies",
+			name = "Notify on insufficient supplies",
+			description = "Sends a notification if you do not have enough supplies in your inventory to complete your current contract.",
+			position = 11
+	)
+	default boolean notifyOnInsufficientSupplies()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+			keyName = "insufficientSuppliesNotification",
+			name = "Insufficient Supplies Notification",
+			description = "Configure a custom notification to send when you do not have enough supplies in your inventory to complete your current contract.",
+			position = 12
+	)
+	default Notification insufficientSuppliesNotification()
+	{
+		return Notification.ON;
 	}
 }

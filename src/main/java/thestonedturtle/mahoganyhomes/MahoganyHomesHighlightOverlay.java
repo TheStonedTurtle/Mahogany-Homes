@@ -24,7 +24,6 @@
  */
 package thestonedturtle.mahoganyhomes;
 
-import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.Graphics2D;
 import javax.inject.Inject;
@@ -37,9 +36,6 @@ import net.runelite.client.ui.overlay.OverlayUtil;
 
 class MahoganyHomesHighlightOverlay extends Overlay
 {
-	public static final Color CLICKBOX_BORDER_COLOR = Color.ORANGE;
-	public static final Color CLICKBOX_HOVER_BORDER_COLOR = CLICKBOX_BORDER_COLOR.darker();
-
 	private final MahoganyHomesPlugin plugin;
 	private final MahoganyHomesConfig config;
 
@@ -64,7 +60,7 @@ class MahoganyHomesHighlightOverlay extends Overlay
 		}
 
 		// Player is not at the home yet, do not render anything
-		if (plugin.distanceBetween(home.getArea(), plugin.getClient().getLocalPlayer().getWorldLocation()) > 0)
+		if (plugin.distanceBetween(home.getArea(), plugin.getClient().getLocalPlayer().getWorldLocation()) > 4)
 		{
 			return null;
 		}
@@ -104,8 +100,13 @@ class MahoganyHomesHighlightOverlay extends Overlay
 			}
 
 			final net.runelite.api.Point mousePosition = plugin.getClient().getMouseCanvasPosition();
-			OverlayUtil.renderHoverableArea(graphics, gameObject.getClickbox(), mousePosition,
-				config.highlightHotspotColor(), CLICKBOX_BORDER_COLOR, CLICKBOX_HOVER_BORDER_COLOR);
+			boolean isRepairHotspot = plugin.isRepairHotspot(spot.getVarb());
+			OverlayUtil.renderHoverableArea(graphics,
+					gameObject.getClickbox(),
+					mousePosition,
+					isRepairHotspot ? config.highlightRepairColor() : config.highlightHotspotColor(),
+					isRepairHotspot ? config.repairBorderColor() : config.hotspotBorderColor(),
+					isRepairHotspot ? config.repairBorderColor().darker() : config.hotspotBorderColor().darker());
 		}
 
 		if (config.highlightStairs())
@@ -136,7 +137,7 @@ class MahoganyHomesHighlightOverlay extends Overlay
 
 				final net.runelite.api.Point mousePosition = plugin.getClient().getMouseCanvasPosition();
 				OverlayUtil.renderHoverableArea(graphics, gameObject.getClickbox(), mousePosition,
-					config.highlightStairsColor(), CLICKBOX_BORDER_COLOR, CLICKBOX_HOVER_BORDER_COLOR);
+					config.highlightStairsColor(), config.stairsBorderColor(), config.stairsBorderColor().darker());
 			}
 		}
 
