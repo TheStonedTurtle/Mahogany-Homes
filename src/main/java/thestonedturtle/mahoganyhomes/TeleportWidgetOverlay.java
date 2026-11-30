@@ -109,30 +109,31 @@ class TeleportWidgetOverlay extends Overlay
 
 	Widget getTabWidget(final TeleportItem.TeleportTab tab)
 	{
-		// The three viewport layouts have distinct components, even with InterfaceID.
 		switch (tab)
 		{
 			case INVENTORY:
-				return getFirstVisibleWidget(InterfaceID.Toplevel.STONE3, InterfaceID.ToplevelOsrsStretch.STONE3, InterfaceID.ToplevelPreEoc.STONE3);
+				return getActiveTabWidget(InterfaceID.Toplevel.STONE3, InterfaceID.ToplevelOsrsStretch.STONE3, InterfaceID.ToplevelPreEoc.STONE3);
 			case EQUIPMENT:
-				return getFirstVisibleWidget(InterfaceID.Toplevel.STONE4, InterfaceID.ToplevelOsrsStretch.STONE4, InterfaceID.ToplevelPreEoc.STONE4);
+				return getActiveTabWidget(InterfaceID.Toplevel.STONE4, InterfaceID.ToplevelOsrsStretch.STONE4, InterfaceID.ToplevelPreEoc.STONE4);
 			case MAGIC:
-				return getFirstVisibleWidget(InterfaceID.Toplevel.STONE6, InterfaceID.ToplevelOsrsStretch.STONE6, InterfaceID.ToplevelPreEoc.STONE6);
+				return getActiveTabWidget(InterfaceID.Toplevel.STONE6, InterfaceID.ToplevelOsrsStretch.STONE6, InterfaceID.ToplevelPreEoc.STONE6);
 			default:
 				return null;
 		}
 	}
 
-	private Widget getFirstVisibleWidget(final int... componentIds)
+	private Widget getActiveTabWidget(final int fixedTab, final int resizableTab, final int bottomLineTab)
 	{
-		for (final int id : componentIds)
+		switch (client.getTopLevelInterfaceId())
 		{
-			final Widget widget = client.getWidget(id);
-			if (widget != null && !widget.isHidden())
-			{
-				return widget;
-			}
+			case InterfaceID.TOPLEVEL:
+				return client.getWidget(fixedTab);
+			case InterfaceID.TOPLEVEL_OSRS_STRETCH:
+				return client.getWidget(resizableTab);
+			case InterfaceID.TOPLEVEL_PRE_EOC:
+				return client.getWidget(bottomLineTab);
+			default:
+				return null;
 		}
-		return null;
 	}
 }

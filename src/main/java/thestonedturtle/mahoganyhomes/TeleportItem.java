@@ -385,8 +385,6 @@ public class TeleportItem
 				}
 			}
 		}
-
-
 		return false;
 	}
 
@@ -449,4 +447,3 @@ public class TeleportItem
 		return items;
 	}
 }
-

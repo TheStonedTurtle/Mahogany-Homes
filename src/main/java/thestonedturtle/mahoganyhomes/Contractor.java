@@ -115,7 +115,7 @@ public enum Contractor
 
 		for (final Contractor c : values())
 		{
-			final int dist = c.area.distanceTo(playerPos);
+			final int dist = c.area.distanceTo2D(playerPos);
 			if (dist < minDistance)
 			{
 				minDistance = dist;

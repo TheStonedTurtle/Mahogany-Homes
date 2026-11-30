@@ -29,6 +29,7 @@ import net.runelite.api.ItemContainer;
 import net.runelite.api.ItemID;
 import net.runelite.api.MenuEntry;
 import net.runelite.api.NPC;
+import net.runelite.api.Player;
 import net.runelite.api.Skill;
 import net.runelite.api.VarbitComposition;
 import net.runelite.api.Varbits;
@@ -215,26 +216,19 @@ public class MahoganyHomesPlugin extends Plugin
 		clientThread.invoke(dialogueHighlighter::clear);
 		lastContractTier = 0;
 		teleportInputsChanged = false;
+		resetContractGuidanceVars();
 		overlayManager.remove(textOverlay);
 		overlayManager.remove(highlightOverlay);
 		overlayManager.remove(teleportItemOverlay);
 		overlayManager.remove(teleportWidgetOverlay);
 		worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
-		client.clearHintArrow();
-		lastHintArrowPoint = null;
-		lastHintArrowNpc = null;
 		varbMap.clear();
 		objectsToMark.clear();
 		laddersToMark.clear();
 		currentHome = null;
-		currentContractor = null;
-		contractorNpc = null;
-		lastContractorCheckLocation = null;
 		lastCompletedHome = null;
 		mapIcon = null;
 		mapArrow = null;
-		teleportItem = null;
-		candidateTeleportItem = null;
 		lastChanged = null;
 		lastCompletedCount = -1;
 		contractTier = 0;
@@ -508,7 +502,12 @@ public class MahoganyHomesPlugin extends Plugin
 			return;
 		}
 
-		WorldPoint playerLocation = client.getLocalPlayer().getWorldLocation();
+		final Player player = client.getLocalPlayer();
+		if (player == null)
+		{
+			return;
+		}
+		final WorldPoint playerLocation = player.getWorldLocation();
 
 		refreshHintArrow(playerLocation);
 		refreshTeleportItem(playerLocation);
@@ -544,9 +543,7 @@ public class MahoganyHomesPlugin extends Plugin
 		final Matcher matcher = CONTRACT_ASSIGNED.matcher(cleanMessage);
 		if (matcher.matches())
 		{
-			final String type = matcher.group(1).toLowerCase();
-			setContactTierFromString(type);
-			updateResourcesInInventory();
+			updateContractTier(getTierByText(matcher.group(1)));
 		}
 
 		if (CONTRACT_FINISHED.matcher(cleanMessage).find())
@@ -747,34 +744,20 @@ public class MahoganyHomesPlugin extends Plugin
 		final Matcher matcher = REQUEST_CONTACT_TIER.matcher(text);
 		if (matcher.matches())
 		{
-			final String type = matcher.group(1).toLowerCase();
-			setContactTierFromString(type);
-			updateResourcesInInventory();
+			updateContractTier(getTierByText(matcher.group(1)));
 		}
 	}
 
-	private void setContactTierFromString(String tier)
+	private void updateContractTier(final int tier)
 	{
-		switch (tier)
+		if (tier <= 0 || (contractTier == tier && lastContractTier == tier))
 		{
-			case "beginner":
-				contractTier = 1;
-				lastContractTier = 1;
-				break;
-			case "novice":
-				contractTier = 2;
-				lastContractTier = 2;
-				break;
-			case "adept":
-				contractTier = 3;
-				lastContractTier = 3;
-				break;
-			case "expert":
-				contractTier = 4;
-				lastContractTier = 4;
-				break;
+			return;
 		}
+		contractTier = tier;
+		lastContractTier = tier;
 		saveLastContractTier();
+		updateResourcesInInventory();
 	}
 
 	private void saveLastContractTier()
@@ -814,34 +797,31 @@ public class MahoganyHomesPlugin extends Plugin
 		if (name != null)
 		{
 			// They may have asked for a contract but already had one, check the configs
-			if (contractTier == 0)
+			if (contractTier == 0 && currentHome == null)
 			{
 				loadFromConfig();
-				// If the config matches the assigned value then do nothing
-				if (currentHome != null && currentHome.getName().equalsIgnoreCase(name))
-				{
-					return;
-				}
 			}
 
-			// If we could parse the tier from the message (only for reminders) make sure the current tier matches it
-			// update the tier and config with the parsed value
-			if (tier != -1)
-			{
-				contractTier = tier;
-				lastContractTier = tier;
-				saveLastContractTier();
-			}
-			updateResourcesInInventory();
+			final int previousTier = contractTier;
+			updateContractTier(tier);
 
 			for (final Home h : Home.values())
 			{
-				if (h.getName().equalsIgnoreCase(name) && (currentHome != h || isPluginTimedOut()))
+				if (!h.getName().equalsIgnoreCase(name))
+				{
+					continue;
+				}
+				if (currentHome != h || isPluginTimedOut())
 				{
 					setCurrentHome(h);
+					updateResourcesInInventory();
 					updateConfig();
-					break;
 				}
+				else if (contractTier != previousTier)
+				{
+					updateConfig();
+				}
+				break;
 			}
 		}
 	}
@@ -933,15 +913,8 @@ public class MahoganyHomesPlugin extends Plugin
 		final TeleportItems items = currentHome != null ? currentHome.getTeleportItems() : (currentContractor != null ? currentContractor.getTeleportItems() : null);
 		candidateTeleportItem = items != null ? items.getClosestTeleportItemOnPlayer(client) : null;
 
-		if (client.getLocalPlayer() != null)
-		{
-			refreshTeleportItem(client.getLocalPlayer().getWorldLocation());
-		}
-		else
-		{
-			teleportItem = candidateTeleportItem;
-		}
-		queueDialogueUpdate();
+		final Player player = client.getLocalPlayer();
+		refreshTeleportItem(player != null ? player.getWorldLocation() : null);
 	}
 
 	private void resetTeleportGuidance()
@@ -1007,8 +980,8 @@ public class MahoganyHomesPlugin extends Plugin
 				}
 			}
 
-			// If teleporting saves travel time and player is far from local contractor, route to best teleport contractor
-			if (bestTeleportContractor != null && (walkDistance > 22 || walkDistance > bestTeleportDistance))
+			// Only switch contractors when the teleport lands closer than walking to the local contractor.
+			if (bestTeleportContractor != null && bestTeleportDistance < walkDistance)
 			{
 				currentContractor = bestTeleportContractor;
 			}
@@ -1110,7 +1083,7 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			log.warn("Stored unrecognized home: {}", name);
 			currentHome = null;
-			configManager.setConfiguration(group, MahoganyHomesConfig.HOME_KEY, null);
+			configManager.unsetConfiguration(group, MahoganyHomesConfig.HOME_KEY);
 		}
 
 		// Get contract tier from config if home was loaded successfully
@@ -1125,21 +1098,27 @@ public class MahoganyHomesPlugin extends Plugin
 			return;
 		}
 
+		int savedTier;
 		try
 		{
-			contractTier = Integer.parseInt(tier);
-			if (contractTier > 0)
-			{
-				lastContractTier = contractTier;
-			}
-			updateResourcesInInventory();
+			savedTier = Integer.parseInt(tier);
 		}
 		catch (NumberFormatException e)
 		{
-			log.warn("Stored unrecognized tier: {}", name);
-			contractTier = 0;
-			configManager.setConfiguration(group, MahoganyHomesConfig.TIER_KEY, null);
+			savedTier = -1;
 		}
+		if (savedTier < 0 || savedTier > PLANK_IDS.size())
+		{
+			log.warn("Stored unrecognized tier: {}", tier);
+			configManager.unsetConfiguration(group, MahoganyHomesConfig.TIER_KEY);
+			savedTier = 0;
+		}
+		contractTier = savedTier;
+		if (contractTier > 0)
+		{
+			lastContractTier = contractTier;
+		}
+		updateResourcesInInventory();
 	}
 
 	private void updateConfig()
@@ -1168,7 +1147,7 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private TeleportItem getRecommendedTeleport(final WorldPoint playerPos)
 	{
-		if (candidateTeleportItem == null)
+		if (candidateTeleportItem == null || playerPos == null)
 		{
 			return null;
 		}
@@ -1409,15 +1388,15 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private int getTierByText(final String tierText)
 	{
-		switch (tierText)
+		switch (tierText.toLowerCase(Locale.ROOT))
 		{
-			case "Beginner":
+			case "beginner":
 				return 1;
-			case "Novice":
+			case "novice":
 				return 2;
-			case "Adept":
+			case "adept":
 				return 3;
-			case "Expert":
+			case "expert":
 				return 4;
 			default:
 				return -1;
@@ -1496,6 +1475,10 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private void queueDialogueUpdate()
 	{
+		if (!running)
+		{
+			return;
+		}
 		clientThread.invoke(() ->
 		{
 			final int generation = dialogueGeneration;

@@ -197,6 +197,21 @@ public class GuidanceRegressionTest
 	}
 
 	@Test
+	public void unchangedTierRequestDoesNotQueueAnotherDialogueUpdate()
+	{
+		final Widget request = option("Could I have an expert contract please?");
+		when(client.getWidget(ComponentID.DIALOG_PLAYER_TEXT)).thenReturn(request);
+
+		plugin.onGameTick(new GameTick());
+		assertEquals(4, plugin.getContractTier());
+		assertEquals(1, tickEnd.size());
+		flush();
+
+		plugin.onGameTick(new GameTick());
+		assertTrue(tickEnd.isEmpty());
+	}
+
+	@Test
 	public void queuedOldLifecycleCannotRecolorAfterRestart()
 	{
 		final Widget expert = option("Expert contract");
@@ -321,6 +336,7 @@ public class GuidanceRegressionTest
 	@Test
 	public void allThreeTabsSupportAllThreeLayouts()
 	{
+		final int[] layouts = {InterfaceID.TOPLEVEL, InterfaceID.TOPLEVEL_OSRS_STRETCH, InterfaceID.TOPLEVEL_PRE_EOC};
 		final int[][] ids = {
 			{InterfaceID.Toplevel.STONE3, InterfaceID.ToplevelOsrsStretch.STONE3, InterfaceID.ToplevelPreEoc.STONE3},
 			{InterfaceID.Toplevel.STONE4, InterfaceID.ToplevelOsrsStretch.STONE4, InterfaceID.ToplevelPreEoc.STONE4},
@@ -329,13 +345,22 @@ public class GuidanceRegressionTest
 		final TeleportWidgetOverlay overlay = new TeleportWidgetOverlay(client, plugin, config);
 		for (int tab = 0; tab < ids.length; tab++)
 		{
-			for (int layout = 0; layout < ids[tab].length; layout++)
+			final Widget[] widgets = new Widget[layouts.length];
+			for (int layout = 0; layout < layouts.length; layout++)
 			{
-				reset(client);
-				final Widget visible = mock(Widget.class);
-				when(client.getWidget(ids[tab][layout])).thenReturn(visible);
-				assertSame(visible, overlay.getTabWidget(TeleportItem.TeleportTab.values()[tab]));
+				widgets[layout] = mock(Widget.class);
+				when(client.getWidget(ids[tab][layout])).thenReturn(widgets[layout]);
 			}
+
+			final TeleportItem.TeleportTab teleportTab = TeleportItem.TeleportTab.values()[tab];
+			for (int layout = 0; layout < layouts.length; layout++)
+			{
+				when(client.getTopLevelInterfaceId()).thenReturn(layouts[layout]);
+				assertSame(widgets[layout], overlay.getTabWidget(teleportTab));
+			}
+
+			when(client.getTopLevelInterfaceId()).thenReturn(-1);
+			assertNull(overlay.getTabWidget(teleportTab));
 		}
 	}
 
@@ -360,9 +385,52 @@ public class GuidanceRegressionTest
 		when(player.getWorldLocation()).thenReturn(new WorldPoint(3240, 3474, 0));
 		plugin.selectPostContractContractor();
 		assertEquals(Contractor.MARLO, plugin.getCurrentContractor());
-		when(player.getWorldLocation()).thenReturn(new WorldPoint(2638, 3293, 0));
+		when(player.getWorldLocation()).thenReturn(new WorldPoint(2638, 3293, 1));
 		plugin.selectPostContractContractor();
 		assertEquals(Contractor.ELLIE, plugin.getCurrentContractor());
+	}
+
+	@Test
+	public void smartRoutingKeepsTheLocalContractorWhenWalkingIsShorter() throws Exception
+	{
+		set("lastCompletedHome", Home.BOB);
+		when(config.contractorMode()).thenReturn(ContractorMode.SMART_NEAREST);
+		final Player player = mock(Player.class);
+		when(client.getLocalPlayer()).thenReturn(player);
+		final ItemContainer inventory = mock(ItemContainer.class);
+		when(client.getItemContainer(InventoryID.INVENTORY)).thenReturn(inventory);
+		when(inventory.contains(ItemID.ARDOUGNE_TELEPORT)).thenReturn(true);
+
+		when(player.getWorldLocation()).thenReturn(new WorldPoint(3213, 3474, 0));
+		plugin.selectPostContractContractor();
+		assertEquals(Contractor.MARLO, plugin.getCurrentContractor());
+
+		when(player.getWorldLocation()).thenReturn(new WorldPoint(3138, 3474, 0));
+		plugin.selectPostContractContractor();
+		assertEquals(Contractor.ELLIE, plugin.getCurrentContractor());
+	}
+
+	@Test
+	public void movementWithSameTeleportDoesNotQueueAnotherDialogueUpdate() throws Exception
+	{
+		set("lastCompletedHome", Home.BOB);
+		when(config.contractorMode()).thenReturn(ContractorMode.SMART_NEAREST);
+		final Player player = mock(Player.class);
+		when(client.getLocalPlayer()).thenReturn(player);
+		when(player.getWorldLocation()).thenReturn(new WorldPoint(3200, 3200, 0));
+		final ItemContainer inventory = mock(ItemContainer.class);
+		when(client.getItemContainer(InventoryID.INVENTORY)).thenReturn(inventory);
+		when(inventory.contains(ItemID.FALADOR_TELEPORT)).thenReturn(true);
+		plugin.selectPostContractContractor();
+		final TeleportItem recommended = plugin.getTeleportItem();
+		assertNotNull(recommended);
+		flush();
+
+		when(player.getWorldLocation()).thenReturn(new WorldPoint(3201, 3200, 0));
+		plugin.onGameTick(new GameTick());
+
+		assertSame(recommended, plugin.getTeleportItem());
+		assertTrue(tickEnd.isEmpty());
 	}
 
 	@Test
@@ -603,6 +671,29 @@ public class GuidanceRegressionTest
 		assertNull(plugin.getCurrentContractor());
 		plugin.onGameTick(new GameTick());
 		verify(configManager, times(1)).getConfiguration("MahoganyHomes.42", MahoganyHomesConfig.HOME_KEY);
+	}
+
+	@Test
+	public void invalidStoredTierKeepsAssignmentAndCanBeRecoveredFromReminder()
+	{
+		final String group = MahoganyHomesConfig.GROUP_NAME + ".0";
+		when(configManager.getConfiguration(group, MahoganyHomesConfig.HOME_KEY)).thenReturn("BOB");
+		when(configManager.getConfiguration(group, MahoganyHomesConfig.TIER_KEY)).thenReturn("5");
+		when(client.getItemContainer(InventoryID.INVENTORY.getId())).thenReturn(mock(ItemContainer.class));
+		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+		plugin.onGameTick(new GameTick());
+		assertEquals(Home.BOB, plugin.getCurrentHome());
+		assertEquals(0, plugin.getContractTier());
+		verify(configManager).unsetConfiguration(group, MahoganyHomesConfig.TIER_KEY);
+
+		final Widget reminder = option(
+			"You're currently on an Expert Contract. Go see Bob in Varrock. You can get another job once you have furnished their home.");
+		when(client.getWidget(ComponentID.DIALOG_NPC_TEXT)).thenReturn(reminder);
+		plugin.onGameTick(new GameTick());
+
+		assertEquals(Home.BOB, plugin.getCurrentHome());
+		assertEquals(4, plugin.getContractTier());
+		verify(configManager).setConfiguration(group, MahoganyHomesConfig.TIER_KEY, 4);
 	}
 
 	@Test
