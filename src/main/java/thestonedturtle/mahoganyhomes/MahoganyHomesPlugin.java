@@ -263,13 +263,12 @@ public class MahoganyHomesPlugin extends Plugin
 		}
 		else if (c.getKey().equals(MahoganyHomesConfig.HINT_ARROW_KEY))
 		{
-			client.clearHintArrow();
-			lastHintArrowPoint = null;
-			lastHintArrowNpc = null;
-			if (client.getLocalPlayer() != null)
+			clientThread.invoke(() ->
 			{
-				refreshHintArrow(client.getLocalPlayer().getWorldLocation());
-			}
+				clearGuidanceHintArrow();
+				final Player player = client.getLocalPlayer();
+				refreshHintArrow(player == null ? null : player.getWorldLocation());
+			});
 		}
 		else if (c.getKey().equals(MahoganyHomesConfig.SESSION_TIMEOUT_KEY))
 		{
@@ -392,11 +391,9 @@ public class MahoganyHomesPlugin extends Plugin
 			lastChanged = Instant.now().minus(pluginTimeoutDuration);
 			// Remove worldPoint and clear hint arrow when plugin times out
 			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
-			client.clearHintArrow();
+			clearGuidanceHintArrow();
 			wasTimedOut = true;
 			resetTeleportGuidance();
-			lastHintArrowPoint = null;
-			lastHintArrowNpc = null;
 		}
 
 		if (e.getEntry().getOption().equals(MahoganyHomesOverlay.RESET_SESSION_OPTION))
@@ -653,7 +650,6 @@ public class MahoganyHomesPlugin extends Plugin
 		final MenuEntry entry = event.getMenuEntry();
 		final String rawOption = entry.getOption();
 		final String option = Text.removeTags(rawOption).trim();
-		final String target = entry.getTarget() != null ? Text.removeTags(entry.getTarget()).trim() : "";
 		final Color teleColor = config.highlightTeleportsColor();
 		final Widget widget = entry.getWidget();
 		final boolean dialogueOption = widget != null && (widget.getId() >>> 16) == InterfaceID.CHATMENU;
@@ -668,12 +664,14 @@ public class MahoganyHomesPlugin extends Plugin
 				return;
 			}
 
-			// Highlight active contract tier in dialogue
-			final String tierName = getTargetTierName().toLowerCase(Locale.ROOT);
-			if (dialogueOption && (option.toLowerCase(Locale.ROOT).contains(tierName) || target.toLowerCase(Locale.ROOT).contains(tierName)))
+			if (dialogueOption)
 			{
-				entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
-				return;
+				final String target = entry.getTarget() == null ? "" : Text.removeTags(entry.getTarget()).trim();
+				if (dialogueHighlighter.isContractTierMenuEntry(widget, option, target, getTargetTierName()))
+				{
+					entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
+					return;
+				}
 			}
 		}
 
@@ -844,8 +842,7 @@ public class MahoganyHomesPlugin extends Plugin
 	private void setCurrentHome(final Home h)
 	{
 		resetTeleportGuidance();
-		lastHintArrowPoint = null;
-		lastHintArrowNpc = null;
+		clearGuidanceHintArrow();
 		contractorNpc = null;
 		currentHome = h;
 		if (currentHome != null)
@@ -854,7 +851,6 @@ public class MahoganyHomesPlugin extends Plugin
 			currentContractor = null;
 			lastContractorCheckLocation = null;
 		}
-		client.clearHintArrow();
 		lastChanged = Instant.now();
 		lastCompletedCount = 0;
 		varbMap.clear();
@@ -926,9 +922,21 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private void clearGuidanceHintArrow()
 	{
-		client.clearHintArrow();
+		final WorldPoint point = lastHintArrowPoint;
+		final NPC npc = lastHintArrowNpc;
 		lastHintArrowPoint = null;
 		lastHintArrowNpc = null;
+		if (point != null || npc != null)
+		{
+			clientThread.invoke(() ->
+			{
+				if ((point != null && point.equals(client.getHintArrowPoint()))
+					|| (npc != null && npc == client.getHintArrowNpc()))
+				{
+					client.clearHintArrow();
+				}
+			});
+		}
 	}
 
 	private void resetContractGuidanceVars()
@@ -1180,12 +1188,7 @@ public class MahoganyHomesPlugin extends Plugin
 	{
 		if (!config.displayHintArrows() || playerPos == null)
 		{
-			if (lastHintArrowPoint != null || lastHintArrowNpc != null)
-			{
-				client.clearHintArrow();
-				lastHintArrowPoint = null;
-				lastHintArrowNpc = null;
-			}
+			clearGuidanceHintArrow();
 			return;
 		}
 
@@ -1196,7 +1199,6 @@ public class MahoganyHomesPlugin extends Plugin
 				final WorldPoint target = currentHome.getLocation();
 				if (!target.equals(lastHintArrowPoint) || lastHintArrowNpc != null)
 				{
-					client.clearHintArrow();
 					client.setHintArrow(target);
 					lastHintArrowPoint = target;
 					lastHintArrowNpc = null;
@@ -1207,12 +1209,7 @@ public class MahoganyHomesPlugin extends Plugin
 				// We are really close to house, only display a hint arrow if we are done.
 				if (getCompletedCount() != 0)
 				{
-					if (lastHintArrowPoint != null || lastHintArrowNpc != null)
-					{
-						client.clearHintArrow();
-						lastHintArrowPoint = null;
-						lastHintArrowNpc = null;
-					}
+					clearGuidanceHintArrow();
 					return;
 				}
 
@@ -1221,7 +1218,6 @@ public class MahoganyHomesPlugin extends Plugin
 				{
 					if (npc.get() != lastHintArrowNpc)
 					{
-						client.clearHintArrow();
 						client.setHintArrow(npc.get());
 						lastHintArrowNpc = npc.get();
 						lastHintArrowPoint = null;
@@ -1250,7 +1246,6 @@ public class MahoganyHomesPlugin extends Plugin
 
 				if (location != null && (!location.equals(lastHintArrowPoint) || lastHintArrowNpc != null))
 				{
-					client.clearHintArrow();
 					client.setHintArrow(location);
 					lastHintArrowPoint = location;
 					lastHintArrowNpc = null;
@@ -1263,7 +1258,6 @@ public class MahoganyHomesPlugin extends Plugin
 			{
 				if (contractorNpc != lastHintArrowNpc)
 				{
-					client.clearHintArrow();
 					client.setHintArrow(contractorNpc);
 					lastHintArrowNpc = contractorNpc;
 					lastHintArrowPoint = null;
@@ -1274,7 +1268,6 @@ public class MahoganyHomesPlugin extends Plugin
 				final WorldPoint target = currentContractor.getLocation();
 				if (!target.equals(lastHintArrowPoint) || lastHintArrowNpc != null)
 				{
-					client.clearHintArrow();
 					client.setHintArrow(target);
 					lastHintArrowPoint = target;
 					lastHintArrowNpc = null;
@@ -1283,12 +1276,7 @@ public class MahoganyHomesPlugin extends Plugin
 		}
 		else
 		{
-			if (lastHintArrowPoint != null || lastHintArrowNpc != null)
-			{
-				client.clearHintArrow();
-				lastHintArrowPoint = null;
-				lastHintArrowNpc = null;
-			}
+			clearGuidanceHintArrow();
 		}
 	}
 

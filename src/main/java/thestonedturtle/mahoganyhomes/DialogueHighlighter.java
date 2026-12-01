@@ -38,6 +38,8 @@ import net.runelite.client.util.Text;
 
 class DialogueHighlighter
 {
+	private static final String[] CONTRACT_TIERS = {"Beginner", "Novice", "Adept", "Expert"};
+
 	private final Client client;
 	private final Map<Widget, HighlightedText> highlighted = new IdentityHashMap<>();
 
@@ -61,19 +63,10 @@ class DialogueHighlighter
 			final Widget[] children = options.getChildren();
 			if (children != null)
 			{
-				// A tier word in an unrelated conversation is not a contractor menu.
-				int tiers = 0;
+				final boolean highlightTier = tier != null && hasContractTierChoices(children);
 				for (final Widget child : children)
 				{
-					if (isTierOption(child, "Beginner") || isTierOption(child, "Novice")
-						|| isTierOption(child, "Adept") || isTierOption(child, "Expert"))
-					{
-						tiers++;
-					}
-				}
-				for (final Widget child : children)
-				{
-					if ((tier != null && tiers > 1 && isTierOption(child, tier)) || containsHint(child, destination))
+					if ((highlightTier && isTierOption(child, tier)) || containsHint(child, destination))
 					{
 						highlight(child, color);
 					}
@@ -88,15 +81,57 @@ class DialogueHighlighter
 		}
 	}
 
+	boolean isContractTierMenuEntry(final Widget widget, final String option, final String target, final String tier)
+	{
+		if (widget == null || widget.getId() != InterfaceID.Chatmenu.OPTIONS
+			|| (!matchesTier(option, tier) && !matchesTier(target, tier)))
+		{
+			return false;
+		}
+
+		final Widget options = client.getWidget(InterfaceID.Chatmenu.OPTIONS);
+		return options != null && !options.isHidden() && hasContractTierChoices(options.getChildren());
+	}
+
+	private boolean hasContractTierChoices(final Widget[] children)
+	{
+		if (children == null)
+		{
+			return false;
+		}
+
+		int tiers = 0;
+		for (final String tier : CONTRACT_TIERS)
+		{
+			for (final Widget child : children)
+			{
+				if (isTierOption(child, tier))
+				{
+					if (++tiers == 2)
+					{
+						return true;
+					}
+					break;
+				}
+			}
+		}
+		return false;
+	}
+
 	private boolean isTierOption(final Widget widget, final String tier)
 	{
 		if (widget == null || widget.isHidden() || widget.getText() == null)
 		{
 			return false;
 		}
-		final String text = Text.removeTags(widget.getText()).trim().toLowerCase(Locale.ROOT);
+		return matchesTier(Text.removeTags(widget.getText()).trim(), tier);
+	}
+
+	private boolean matchesTier(final String text, final String tier)
+	{
+		final String label = text.toLowerCase(Locale.ROOT);
 		final String name = tier.toLowerCase(Locale.ROOT);
-		return text.equals(name) || text.startsWith(name + " ");
+		return label.equals(name) || label.startsWith(name + " ");
 	}
 
 	private boolean containsHint(final Widget widget, final String hint)

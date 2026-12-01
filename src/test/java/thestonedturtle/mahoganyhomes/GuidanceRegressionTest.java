@@ -773,7 +773,7 @@ public class GuidanceRegressionTest
 		set("contractorNpc", mock(NPC.class));
 		set("candidateTeleportItem", item);
 		set("lastHintArrowPoint", Contractor.AMY.getLocation());
-		set("lastHintArrowNpc", mock(NPC.class));
+		when(client.getHintArrowPoint()).thenReturn(Contractor.AMY.getLocation());
 		set("lastContractorCheckLocation", Contractor.AMY.getLocation());
 		plugin.teleportItem = item;
 	}
