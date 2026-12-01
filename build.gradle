@@ -38,3 +38,11 @@ tasks.withType(JavaCompile) {
 checkstyle {
     configDirectory = file('./')
 }
+
+task run(type: JavaExec) {
+	group = 'Application'
+	description = 'Runs the Mahogany Homes test client with RuneLite'
+	classpath = sourceSets.test.runtimeClasspath
+	mainClass = 'thestonedturtle.mahoganyhomes.MahoganyHomesPluginTest'
+	enableAssertions = true
+}

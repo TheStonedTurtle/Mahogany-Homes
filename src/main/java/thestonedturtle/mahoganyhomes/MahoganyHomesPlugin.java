@@ -2,6 +2,7 @@ package thestonedturtle.mahoganyhomes;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Provides;
+import java.awt.Color;
 import java.awt.image.BufferedImage;
 import java.time.Duration;
 import java.time.Instant;
@@ -9,6 +10,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -25,7 +27,12 @@ import net.runelite.api.GameState;
 import net.runelite.api.InventoryID;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.ItemID;
+import net.runelite.api.MenuEntry;
 import net.runelite.api.NPC;
+import net.runelite.api.Player;
+import net.runelite.api.Skill;
+import net.runelite.api.VarbitComposition;
+import net.runelite.api.Varbits;
 import net.runelite.api.coords.WorldArea;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.ChatMessage;
@@ -34,8 +41,13 @@ import net.runelite.api.events.GameObjectSpawned;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuEntryAdded;
+import net.runelite.api.events.ScriptCallbackEvent;
+import net.runelite.api.events.StatChanged;
 import net.runelite.api.events.UsernameChanged;
 import net.runelite.api.events.VarbitChanged;
+import net.runelite.api.events.WidgetLoaded;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
@@ -50,6 +62,7 @@ import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.worldmap.WorldMapPointManager;
+import net.runelite.client.util.ColorUtil;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.Text;
 
@@ -63,7 +76,7 @@ public class MahoganyHomesPlugin extends Plugin
 	static final Pattern CONTRACT_PATTERN = Pattern.compile("(Please could you g|G)o see (\\w*)[ ,][\\w\\s,-]*[?.] You can get another job once you have furnished \\w* home\\.");
 	@VisibleForTesting
 	static final Pattern REMINDER_PATTERN = Pattern.compile("You're currently on an? (\\w*) Contract\\. Go see (\\w*)[ ,][\\w\\s,-]*\\. You can get another job once you have furnished \\w* home\\.");
-	private static final Pattern CONTRACT_FINISHED = Pattern.compile("You have completed [\\d,]* contracts with a total of [\\d,]* points?\\.");
+	private static final Pattern CONTRACT_FINISHED = Pattern.compile("You have completed (?:a|another|your|[\\d,]+) contracts?(?: with a total of [\\d,]+ points?)?", Pattern.CASE_INSENSITIVE);
 	private static final Pattern CONTRACT_ASSIGNED = Pattern.compile("(\\w*) Contract: Go see [\\w\\s,-]*\\.");
 	private static final Pattern REQUEST_CONTACT_TIER = Pattern.compile("Could I have an? (\\w*) contract please\\?");
 
@@ -72,6 +85,12 @@ public class MahoganyHomesPlugin extends Plugin
 	@Getter
 	@Inject
 	private Client client;
+
+	@VisibleForTesting
+	void setClient(final Client client)
+	{
+		this.client = client;
+	}
 
 	@Inject
 	private ClientThread clientThread;
@@ -93,6 +112,18 @@ public class MahoganyHomesPlugin extends Plugin
 
 	@Inject
 	private TeleportItemOverlay teleportItemOverlay;
+
+	@Inject
+	private TeleportWidgetOverlay teleportWidgetOverlay;
+
+	@Inject
+	private DialogueHighlighter dialogueHighlighter;
+
+	private volatile boolean running;
+	private volatile int dialogueGeneration;
+	private int pendingDialogueGeneration = -1;
+	private boolean teleportInputsChanged;
+	private volatile boolean restoreContractOnLogin;
 
 	@Inject
 	private WorldMapPointManager worldMapPointManager;
@@ -118,14 +149,26 @@ public class MahoganyHomesPlugin extends Plugin
 
 	@Getter
 	private Home currentHome;
+	@Getter
+	private Contractor currentContractor;
+	private WorldPoint lastContractorCheckLocation;
+	private Home lastCompletedHome;
 	private boolean varbChange;
-    private boolean plankSackVarbChange;
+	private boolean plankSackVarbChange;
 	private boolean wasTimedOut;
 	@Getter
 	private int contractTier = 0;
+	@Getter
+	private int lastContractTier = 0;
 
 	@Getter
 	public TeleportItem teleportItem;
+	@Getter
+	private TeleportItem candidateTeleportItem;
+	@Getter
+	private NPC contractorNpc;
+	private WorldPoint lastHintArrowPoint;
+	private NPC lastHintArrowNpc;
 
 	@Getter
 	private int numPlanksInInventory = 0;
@@ -146,9 +189,13 @@ public class MahoganyHomesPlugin extends Plugin
 	@Override
 	public void startUp()
 	{
+		running = true;
+		restoreContractOnLogin = true;
+		dialogueGeneration++;
 		overlayManager.add(textOverlay);
 		overlayManager.add(highlightOverlay);
 		overlayManager.add(teleportItemOverlay);
+		overlayManager.add(teleportWidgetOverlay);
 		if (client.getGameState() == GameState.LOGGED_IN)
 		{
 			clientThread.invoke(this::loadFromConfig);
@@ -157,23 +204,31 @@ public class MahoganyHomesPlugin extends Plugin
 		lastChanged = Instant.now();
 		lastCompletedCount = 0;
 		pluginTimeoutDuration = Duration.ofMinutes(config.sessionTimeout());
+		queueDialogueUpdate();
 	}
 
 	@Override
 	public void shutDown()
 	{
+		running = false;
+		restoreContractOnLogin = false;
+		dialogueGeneration++;
+		clientThread.invoke(dialogueHighlighter::clear);
+		lastContractTier = 0;
+		teleportInputsChanged = false;
+		resetContractGuidanceVars();
 		overlayManager.remove(textOverlay);
 		overlayManager.remove(highlightOverlay);
 		overlayManager.remove(teleportItemOverlay);
+		overlayManager.remove(teleportWidgetOverlay);
 		worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
-		client.clearHintArrow();
 		varbMap.clear();
 		objectsToMark.clear();
 		laddersToMark.clear();
 		currentHome = null;
+		lastCompletedHome = null;
 		mapIcon = null;
 		mapArrow = null;
-		teleportItem = null;
 		lastChanged = null;
 		lastCompletedCount = -1;
 		contractTier = 0;
@@ -185,6 +240,14 @@ public class MahoganyHomesPlugin extends Plugin
 	@Subscribe
 	public void onConfigChanged(ConfigChanged c)
 	{
+		if ("spellbook".equals(c.getGroup()))
+		{
+			clientThread.invoke(() ->
+			{
+				teleportInputsChanged = true;
+			});
+			return;
+		}
 		if (!c.getGroup().equals(MahoganyHomesConfig.GROUP_NAME))
 		{
 			return;
@@ -200,11 +263,12 @@ public class MahoganyHomesPlugin extends Plugin
 		}
 		else if (c.getKey().equals(MahoganyHomesConfig.HINT_ARROW_KEY))
 		{
-			client.clearHintArrow();
-			if (client.getLocalPlayer() != null)
+			clientThread.invoke(() ->
 			{
-				refreshHintArrow(client.getLocalPlayer().getWorldLocation());
-			}
+				clearGuidanceHintArrow();
+				final Player player = client.getLocalPlayer();
+				refreshHintArrow(player == null ? null : player.getWorldLocation());
+			});
 		}
 		else if (c.getKey().equals(MahoganyHomesConfig.SESSION_TIMEOUT_KEY))
 		{
@@ -212,33 +276,71 @@ public class MahoganyHomesPlugin extends Plugin
 		}
 		else if (c.getKey().equals(MahoganyHomesConfig.SHORTEST_PATH_KEY))
 		{
-
-			if (config.useShortestPath() && currentHome != null && client.getLocalPlayer() != null)
+			if (config.useShortestPath() && client.getLocalPlayer() != null)
 			{
-				setShortestPath(client.getLocalPlayer().getWorldLocation(), currentHome.getLocation());
+				if (currentHome != null)
+				{
+					setShortestPath(client.getLocalPlayer().getWorldLocation(), currentHome.getLocation());
+				}
+				else if (currentContractor != null && config.postContractGuidance())
+				{
+					setShortestPath(client.getLocalPlayer().getWorldLocation(), currentContractor.getLocation());
+				}
 			}
 		}
+		else if (c.getKey().equals(MahoganyHomesConfig.HIGHLIGHT_TELEPORTS_KEY))
+		{
+			clientThread.invoke(this::updateTeleportItem);
+		}
+		else if (c.getKey().equals(MahoganyHomesConfig.POST_CONTRACT_KEY) || c.getKey().equals(MahoganyHomesConfig.CONTRACTOR_MODE_KEY))
+		{
+			if (currentHome == null)
+			{
+				clientThread.invoke(this::selectPostContractContractor);
+			}
+		}
+		queueDialogueUpdate();
 	}
 
 	@Subscribe
 	public void onVarbitChanged(VarbitChanged event)
 	{
+		if (event.getVarbitId() == Varbits.SPELLBOOK || TeleportItem.isRunePouchVarbit(event.getVarbitId())
+			|| event.getVarbitId() == VarbitID.POH_HOUSE_LOCATION)
+		{
+			teleportInputsChanged = true;
+		}
+		else if (event.getVarpId() >= 0)
+		{
+			// Server updates can report the containing varp instead of the house varbit.
+			final VarbitComposition houseLocation = client.getVarbit(VarbitID.POH_HOUSE_LOCATION);
+			if (houseLocation != null && event.getVarpId() == houseLocation.getIndex())
+			{
+				teleportInputsChanged = true;
+			}
+		}
 		// Defer to game tick for better performance
 		varbChange = true;
-        switch (event.getVarbitId())
-        {   // Limit unnecessary resource recalculations
-            // if the varbit isn't a plank sack value
-            case VarbitID.PLANK_SACK_PLAIN:
-            case VarbitID.PLANK_SACK_OAK:
-            case VarbitID.PLANK_SACK_TEAK:
-            case VarbitID.PLANK_SACK_MAHOGANY:
-                plankSackVarbChange = true;
-        }
+		switch (event.getVarbitId())
+		{	// Limit unnecessary resource recalculations
+			// if the varbit isn't a plank sack value
+			case VarbitID.PLANK_SACK_PLAIN:
+			case VarbitID.PLANK_SACK_OAK:
+			case VarbitID.PLANK_SACK_TEAK:
+			case VarbitID.PLANK_SACK_MAHOGANY:
+				plankSackVarbChange = true;
+		}
 	}
 
 	@Subscribe
 	public void onGameStateChanged(GameStateChanged e)
 	{
+		if (e.getGameState() == GameState.LOGIN_SCREEN)
+		{
+			restoreContractOnLogin = true;
+			lastCompletedHome = null;
+			resetContractGuidanceVars();
+		}
 		if (e.getGameState() == GameState.LOADING)
 		{
 			objectsToMark.clear();
@@ -249,6 +351,11 @@ public class MahoganyHomesPlugin extends Plugin
 	@Subscribe
 	public void onUsernameChanged(UsernameChanged e)
 	{
+		resetContractGuidanceVars();
+		lastCompletedHome = null;
+		restoreContractOnLogin = true;
+		currentHome = null;
+		contractTier = 0;
 		loadFromConfig();
 	}
 
@@ -284,8 +391,9 @@ public class MahoganyHomesPlugin extends Plugin
 			lastChanged = Instant.now().minus(pluginTimeoutDuration);
 			// Remove worldPoint and clear hint arrow when plugin times out
 			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
-			client.clearHintArrow();
+			clearGuidanceHintArrow();
 			wasTimedOut = true;
+			resetTeleportGuidance();
 		}
 
 		if (e.getEntry().getOption().equals(MahoganyHomesOverlay.RESET_SESSION_OPTION))
@@ -298,15 +406,64 @@ public class MahoganyHomesPlugin extends Plugin
 	@Subscribe
 	public void onGameTick(GameTick t)
 	{
+		if (restoreContractOnLogin && client.getGameState() == GameState.LOGGED_IN)
+		{
+			// UsernameChanged can arrive before the account hash/profile is ready.
+			// Retry once on the first logged-in tick, never on ordinary region loads.
+			restoreContractOnLogin = false;
+			resetContractGuidanceVars();
+			currentHome = null;
+			contractTier = 0;
+			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
+			loadFromConfig();
+			updateVarbMap();
+		}
 		if (contractTier == 0 || currentHome == null)
 		{
 			checkForContractTierDialog();
 		}
 
 		checkForAssignmentDialog();
+		if (teleportInputsChanged)
+		{
+			teleportInputsChanged = false;
+			refreshTeleportAvailability();
+		}
 
 		if (currentHome == null)
 		{
+			if (stopTimedOutGuidance())
+			{
+				return;
+			}
+			if (lastCompletedHome != null && config.postContractGuidance() && config.contractorMode() != ContractorMode.DISABLED && client.getLocalPlayer() != null)
+			{
+				final WorldPoint playerLocation = client.getLocalPlayer().getWorldLocation();
+
+				if (config.contractorMode() == ContractorMode.SMART_NEAREST
+					&& (lastContractorCheckLocation == null || !lastContractorCheckLocation.equals(playerLocation)))
+				{
+					lastContractorCheckLocation = playerLocation;
+					selectPostContractContractor();
+				}
+
+				if (currentContractor != null)
+				{
+					contractorNpc = client.getNpcs().stream()
+						.filter(n -> Contractor.fromNpc(n) == currentContractor)
+						.findFirst()
+						.orElse(null);
+					refreshHintArrow(playerLocation);
+					refreshTeleportItem(playerLocation);
+				}
+			}
+			else if (lastCompletedHome == null || !config.postContractGuidance() || config.contractorMode() == ContractorMode.DISABLED)
+			{
+				if (currentContractor != null || contractorNpc != null || candidateTeleportItem != null)
+				{
+					resetContractGuidanceVars();
+				}
+			}
 			return;
 		}
 
@@ -337,63 +494,241 @@ public class MahoganyHomesPlugin extends Plugin
 			}
 		}
 
-		// The plugin automatically disables after 5 minutes of inactivity.
-		if (isPluginTimedOut())
+		if (stopTimedOutGuidance())
 		{
-			if (!wasTimedOut)
-			{
-				// Remove worldPoint and clear hint arrow when plugin times out
-				worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
-				client.clearHintArrow();
-			}
-			wasTimedOut = true;
 			return;
 		}
 
-		WorldPoint playerLocation = client.getLocalPlayer().getWorldLocation();
+		final Player player = client.getLocalPlayer();
+		if (player == null)
+		{
+			return;
+		}
+		final WorldPoint playerLocation = player.getWorldLocation();
 
 		refreshHintArrow(playerLocation);
 		refreshTeleportItem(playerLocation);
 	}
 
+	private boolean stopTimedOutGuidance()
+	{
+		if (!isPluginTimedOut())
+		{
+			return false;
+		}
+		if (!wasTimedOut)
+		{
+			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
+			clearGuidanceHintArrow();
+			resetTeleportGuidance();
+			contractorNpc = null;
+			lastContractorCheckLocation = null;
+		}
+		wasTimedOut = true;
+		return true;
+	}
+
 	@Subscribe
 	public void onChatMessage(ChatMessage e)
 	{
-		if (!e.getType().equals(ChatMessageType.GAMEMESSAGE))
+		if (e.getType() != ChatMessageType.GAMEMESSAGE && e.getType() != ChatMessageType.SPAM && e.getType() != ChatMessageType.MESBOX)
 		{
 			return;
 		}
 
-		final Matcher matcher = CONTRACT_ASSIGNED.matcher(Text.removeTags(e.getMessage()));
+		final String cleanMessage = Text.removeTags(e.getMessage());
+		final Matcher matcher = CONTRACT_ASSIGNED.matcher(cleanMessage);
 		if (matcher.matches())
 		{
-			final String type = matcher.group(1).toLowerCase();
-			setContactTierFromString(type);
-			updateResourcesInInventory();
+			updateContractTier(getTierByText(matcher.group(1)));
 		}
 
-		if (CONTRACT_FINISHED.matcher(Text.removeTags(e.getMessage())).matches())
+		if (CONTRACT_FINISHED.matcher(cleanMessage).find())
 		{
-			sessionContracts++;
-			sessionPoints += getPointsForCompletingTask();
-			setCurrentHome(null);
-			updateConfig();
+			completeCurrentContract();
 		}
 	}
 
 	@Subscribe
 	public void onItemContainerChanged(ItemContainerChanged event)
 	{
-		if (contractTier == 0 || isPluginTimedOut())
+		if (event.getContainerId() != InventoryID.INVENTORY.getId() && event.getContainerId() != InventoryID.EQUIPMENT.getId())
 		{
 			return;
 		}
-		if (event.getContainerId() == InventoryID.INVENTORY.getId())
+
+		if (event.getContainerId() == InventoryID.INVENTORY.getId() && contractTier != 0 && !isPluginTimedOut())
 		{
 			updateResourcesInInventory();
 		}
+
+		if ((currentHome == null && (!config.postContractGuidance() || currentContractor == null)) || !config.highlightTeleports())
+		{
+			return;
+		}
+
+		refreshTeleportAvailability();
 	}
 
+	@Subscribe
+	public void onStatChanged(final StatChanged event)
+	{
+		if (event.getSkill() == Skill.MAGIC)
+		{
+			teleportInputsChanged = true;
+		}
+	}
+
+	private void refreshTeleportAvailability()
+	{
+		if (currentHome == null && currentContractor != null && config.contractorMode() == ContractorMode.SMART_NEAREST)
+		{
+			selectPostContractContractor();
+		}
+		else
+		{
+			updateTeleportItem();
+		}
+	}
+
+	int getTargetContractTier()
+	{
+		if (contractTier > 0)
+		{
+			return contractTier;
+		}
+
+		if (lastContractTier > 0)
+		{
+			return lastContractTier;
+		}
+
+		if (client == null)
+		{
+			return 4;
+		}
+
+		final int conLevel = client.getRealSkillLevel(Skill.CONSTRUCTION);
+		if (conLevel >= 70)
+		{
+			return 4; // Expert
+		}
+		else if (conLevel >= 50)
+		{
+			return 3; // Adept
+		}
+		else if (conLevel >= 20)
+		{
+			return 2; // Novice
+		}
+		return 1; // Beginner
+	}
+
+	String getTargetTierName()
+	{
+		switch (getTargetContractTier())
+		{
+			case 1:
+				return "Beginner";
+			case 2:
+				return "Novice";
+			case 3:
+				return "Adept";
+			case 4:
+			default:
+				return "Expert";
+		}
+	}
+
+	@Subscribe
+	public void onMenuEntryAdded(MenuEntryAdded event)
+	{
+		if (isPluginTimedOut())
+		{
+			return;
+		}
+		final MenuEntry entry = event.getMenuEntry();
+		final String rawOption = entry.getOption();
+		final String option = Text.removeTags(rawOption).trim();
+		final Color teleColor = config.highlightTeleportsColor();
+		final Widget widget = entry.getWidget();
+		final boolean dialogueOption = widget != null && (widget.getId() >>> 16) == InterfaceID.CHATMENU;
+
+		// Contractor right-click and dialogue tier highlights
+		if (currentHome == null && teleColor != null && config.highlightContractorTiers())
+		{
+			// Highlight "Last-tier contract" on Contractor NPC
+			if (option.equalsIgnoreCase("Last-tier contract") && Contractor.fromNpc(entry.getNpc()) != null)
+			{
+				entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
+				return;
+			}
+
+			if (dialogueOption)
+			{
+				final String target = entry.getTarget() == null ? "" : Text.removeTags(entry.getTarget()).trim();
+				if (dialogueHighlighter.isContractTierMenuEntry(widget, option, target, getTargetTierName()))
+				{
+					entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
+					return;
+				}
+			}
+		}
+
+		// Teleport item and menu highlights
+		if (teleportItem == null || !config.highlightTeleports() || (currentHome == null && currentContractor == null) || teleColor == null)
+		{
+			return;
+		}
+
+		final String hint = teleportItem.getDestinationHint();
+		final boolean matchingItem = !teleportItem.isSpell() && teleportItem.matchesMenuEntry(entry);
+		final boolean teleportMenu = widget != null && ((widget.getId() >>> 16) == InterfaceID.MENU || dialogueOption);
+
+		boolean match = false;
+		if (matchingItem && teleportItem.getItemId() == ItemID.VARROCK_TELEPORT)
+		{
+			// Highlight the explicit square destination, not a default Break that may go to GE.
+			if (option.equalsIgnoreCase("Varrock"))
+			{
+				entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
+			}
+			return;
+		}
+
+		// Match direct destination hint in right-click options
+		if (hint != null && (matchingItem || teleportMenu))
+		{
+			final String lowerOpt = option.toLowerCase(Locale.ROOT);
+			final String lowerHint = hint.toLowerCase(Locale.ROOT);
+			if (!lowerOpt.isEmpty() && lowerOpt.contains(lowerHint))
+			{
+				match = true;
+			}
+			else if (option.equalsIgnoreCase("Rub") && matchingItem)
+			{
+				match = true;
+			}
+		}
+
+		// Match item actions for tablets, spells, and cape teleports
+		if (!match && matchingItem)
+		{
+			if (option.equalsIgnoreCase("Break") || option.equalsIgnoreCase("Cast") || option.equalsIgnoreCase("Teleport") || option.equalsIgnoreCase("Read"))
+			{
+				match = true;
+			}
+		}
+		if (teleportItem.isSpell() && teleportItem.matchesMenuEntry(entry) && option.equalsIgnoreCase("Cast"))
+		{
+			match = true;
+		}
+
+		if (match)
+		{
+			entry.setOption(ColorUtil.prependColorTag(rawOption, teleColor));
+		}
+	}
 
 	private void checkForContractTierDialog()
 	{
@@ -407,28 +742,29 @@ public class MahoganyHomesPlugin extends Plugin
 		final Matcher matcher = REQUEST_CONTACT_TIER.matcher(text);
 		if (matcher.matches())
 		{
-			final String type = matcher.group(1).toLowerCase();
-			setContactTierFromString(type);
-			updateResourcesInInventory();
+			updateContractTier(getTierByText(matcher.group(1)));
 		}
 	}
 
-	private void setContactTierFromString (String tier)
+	private void updateContractTier(final int tier)
 	{
-		switch (tier)
+		if (tier <= 0 || (contractTier == tier && lastContractTier == tier))
 		{
-			case "beginner":
-				contractTier = 1;
-				break;
-			case "novice":
-				contractTier = 2;
-				break;
-			case "adept":
-				contractTier = 3;
-				break;
-			case "expert":
-				contractTier = 4;
-				break;
+			return;
+		}
+		contractTier = tier;
+		lastContractTier = tier;
+		saveLastContractTier();
+		updateResourcesInInventory();
+	}
+
+	private void saveLastContractTier()
+	{
+		queueDialogueUpdate();
+		if (lastContractTier > 0 && client.getGameState() == GameState.LOGGED_IN)
+		{
+			final String group = MahoganyHomesConfig.GROUP_NAME + "." + client.getAccountHash();
+			configManager.setConfiguration(group, MahoganyHomesConfig.LAST_TIER_KEY, lastContractTier);
 		}
 	}
 
@@ -459,40 +795,62 @@ public class MahoganyHomesPlugin extends Plugin
 		if (name != null)
 		{
 			// They may have asked for a contract but already had one, check the configs
-			if (contractTier == 0)
+			if (contractTier == 0 && currentHome == null)
 			{
 				loadFromConfig();
-				// If the config matches the assigned value then do nothing
-				if (currentHome != null && currentHome.getName().equalsIgnoreCase(name))
-				{
-					return;
-				}
 			}
 
-			// If we could parse the tier from the message (only for reminders) make sure the current tier matches it
-			// update the tier and config with the parsed value
-			if (tier != -1)
-			{
-				contractTier = tier;
-			}
-			updateResourcesInInventory();
+			final int previousTier = contractTier;
+			updateContractTier(tier);
 
 			for (final Home h : Home.values())
 			{
-				if (h.getName().equalsIgnoreCase(name) && (currentHome != h || isPluginTimedOut()))
+				if (!h.getName().equalsIgnoreCase(name))
+				{
+					continue;
+				}
+				if (currentHome != h || isPluginTimedOut())
 				{
 					setCurrentHome(h);
+					updateResourcesInInventory();
 					updateConfig();
-					break;
 				}
+				else if (contractTier != previousTier)
+				{
+					updateConfig();
+				}
+				break;
 			}
 		}
 	}
 
+	void completeCurrentContract()
+	{
+		if (currentHome == null)
+		{
+			return;
+		}
+
+		sessionContracts++;
+		sessionPoints += getPointsForCompletingTask();
+		lastCompletedHome = currentHome;
+		setCurrentHome(null);
+		updateConfig();
+		selectPostContractContractor();
+	}
+
 	private void setCurrentHome(final Home h)
 	{
+		resetTeleportGuidance();
+		clearGuidanceHintArrow();
+		contractorNpc = null;
 		currentHome = h;
-		client.clearHintArrow();
+		if (currentHome != null)
+		{
+			lastCompletedHome = null;
+			currentContractor = null;
+			lastContractorCheckLocation = null;
+		}
 		lastChanged = Instant.now();
 		lastCompletedCount = 0;
 		varbMap.clear();
@@ -500,6 +858,11 @@ public class MahoganyHomesPlugin extends Plugin
 		if (currentHome == null)
 		{
 			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
+			if (contractTier > 0)
+			{
+				lastContractTier = contractTier;
+				saveLastContractTier();
+			}
 			contractTier = 0;
 			teleportItem = null;
 			numPlanksInInventory = 0;
@@ -532,7 +895,130 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private void updateTeleportItem()
 	{
-		teleportItem = currentHome.getTeleportItems().getClosestTeleportItemOnPlayer(client);
+		if (!running)
+		{
+			return;
+		}
+		if (isPluginTimedOut() || (currentHome == null && (currentContractor == null || !config.postContractGuidance()
+			|| config.contractorMode() == ContractorMode.DISABLED)) || !config.highlightTeleports())
+		{
+			resetTeleportGuidance();
+			return;
+		}
+
+		final TeleportItems items = currentHome != null ? currentHome.getTeleportItems() : (currentContractor != null ? currentContractor.getTeleportItems() : null);
+		candidateTeleportItem = items != null ? items.getClosestTeleportItemOnPlayer(client) : null;
+
+		final Player player = client.getLocalPlayer();
+		refreshTeleportItem(player != null ? player.getWorldLocation() : null);
+	}
+
+	private void resetTeleportGuidance()
+	{
+		teleportItem = null;
+		candidateTeleportItem = null;
+		queueDialogueUpdate();
+	}
+
+	private void clearGuidanceHintArrow()
+	{
+		final WorldPoint point = lastHintArrowPoint;
+		final NPC npc = lastHintArrowNpc;
+		lastHintArrowPoint = null;
+		lastHintArrowNpc = null;
+		if (point != null || npc != null)
+		{
+			clientThread.invoke(() ->
+			{
+				if ((point != null && point.equals(client.getHintArrowPoint()))
+					|| (npc != null && npc == client.getHintArrowNpc()))
+				{
+					client.clearHintArrow();
+				}
+			});
+		}
+	}
+
+	private void resetContractGuidanceVars()
+	{
+		currentContractor = null;
+		contractorNpc = null;
+		lastContractorCheckLocation = null;
+		resetTeleportGuidance();
+		clearGuidanceHintArrow();
+	}
+
+	void selectPostContractContractor()
+	{
+		if (!running || currentHome != null)
+		{
+			return;
+		}
+		if (lastCompletedHome == null || !config.postContractGuidance() || config.contractorMode() == ContractorMode.DISABLED || isPluginTimedOut())
+		{
+			resetContractGuidanceVars();
+			return;
+		}
+		final Contractor previousContractor = currentContractor;
+
+		if (config.contractorMode() == ContractorMode.ALWAYS_AMY)
+		{
+			currentContractor = Contractor.AMY;
+		}
+		else
+		{
+			final WorldPoint playerPos = client.getLocalPlayer() != null ? client.getLocalPlayer().getWorldLocation() : null;
+			final Contractor local = playerPos != null ? Contractor.getClosestContractor(playerPos) : (lastCompletedHome != null ? Contractor.fromHome(lastCompletedHome) : Contractor.AMY);
+
+			final int walkDistance = (local != null && playerPos != null) ? distanceBetween(local.getArea(), playerPos) : Integer.MAX_VALUE;
+
+			Contractor bestTeleportContractor = null;
+			int bestTeleportDistance = Integer.MAX_VALUE;
+
+			for (final Contractor c : Contractor.values())
+			{
+				if (c.getTeleportItems() != null)
+				{
+					final TeleportItem item = c.getTeleportItems().getClosestTeleportItemOnPlayer(client);
+					if (item != null && item.getDistance() < bestTeleportDistance)
+					{
+						bestTeleportDistance = item.getDistance();
+						bestTeleportContractor = c;
+					}
+				}
+			}
+
+			// Only switch contractors when the teleport lands closer than walking to the local contractor.
+			if (bestTeleportContractor != null && bestTeleportDistance < walkDistance)
+			{
+				currentContractor = bestTeleportContractor;
+			}
+			else
+			{
+				currentContractor = local != null ? local : Contractor.AMY;
+			}
+		}
+
+		if (currentContractor != previousContractor)
+		{
+			contractorNpc = null;
+			clearGuidanceHintArrow();
+		}
+
+		if (config.displayHintArrows() && client.getLocalPlayer() != null)
+		{
+			refreshHintArrow(client.getLocalPlayer().getWorldLocation());
+		}
+
+		if (config.useShortestPath() && client.getLocalPlayer() != null && currentContractor != null)
+		{
+			setShortestPath(client.getLocalPlayer().getWorldLocation(), currentContractor.getLocation());
+		}
+
+		if (config.highlightTeleports() && client.getLocalPlayer() != null)
+		{
+			clientThread.invoke(this::updateTeleportItem);
+		}
 	}
 
 	private void processGameObjects(final GameObject cur, final GameObject prev)
@@ -565,16 +1051,31 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			varbMap.put(spot.getVarb(), client.getVarbitValue(spot.getVarb()));
 		}
-        if (plankSackVarbChange)
-        {
-            updateResourcesInInventory();
-            plankSackVarbChange = false;
-        }
+		if (plankSackVarbChange)
+		{
+			updateResourcesInInventory();
+			plankSackVarbChange = false;
+		}
 	}
 
 	private void loadFromConfig()
 	{
 		final String group = MahoganyHomesConfig.GROUP_NAME + "." + client.getAccountHash();
+
+		final String lastTier = configManager.getConfiguration(group, MahoganyHomesConfig.LAST_TIER_KEY);
+		lastContractTier = 0;
+		if (lastTier != null)
+		{
+			try
+			{
+				final int savedTier = Integer.parseInt(lastTier);
+				lastContractTier = savedTier >= 1 && savedTier <= 4 ? savedTier : 0;
+			}
+			catch (NumberFormatException ignored)
+			{
+			}
+		}
+
 		final String name = configManager.getConfiguration(group, MahoganyHomesConfig.HOME_KEY);
 		if (name == null)
 		{
@@ -590,7 +1091,7 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			log.warn("Stored unrecognized home: {}", name);
 			currentHome = null;
-			configManager.setConfiguration(group, MahoganyHomesConfig.HOME_KEY, null);
+			configManager.unsetConfiguration(group, MahoganyHomesConfig.HOME_KEY);
 		}
 
 		// Get contract tier from config if home was loaded successfully
@@ -605,15 +1106,25 @@ public class MahoganyHomesPlugin extends Plugin
 			return;
 		}
 
+		int savedTier;
 		try
 		{
-			contractTier = Integer.parseInt(tier);
+			savedTier = Integer.parseInt(tier);
 		}
-		catch (IllegalArgumentException e)
+		catch (NumberFormatException e)
 		{
-			log.warn("Stored unrecognized contract tier: {}", tier);
-			contractTier = 0;
+			savedTier = -1;
+		}
+		if (savedTier < 0 || savedTier > PLANK_IDS.size())
+		{
+			log.warn("Stored unrecognized tier: {}", tier);
 			configManager.unsetConfiguration(group, MahoganyHomesConfig.TIER_KEY);
+			savedTier = 0;
+		}
+		contractTier = savedTier;
+		if (contractTier > 0)
+		{
+			lastContractTier = contractTier;
 		}
 		updateResourcesInInventory();
 	}
@@ -625,64 +1136,147 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			configManager.unsetConfiguration(group, MahoganyHomesConfig.HOME_KEY);
 			configManager.unsetConfiguration(group, MahoganyHomesConfig.TIER_KEY);
-		}
-		else
-		{
-			configManager.setConfiguration(group, MahoganyHomesConfig.HOME_KEY, currentHome.getName());
-			configManager.setConfiguration(group, MahoganyHomesConfig.TIER_KEY, contractTier);
-		}
-	}
-
-	private void refreshHintArrow(final WorldPoint playerPos)
-	{
-		client.clearHintArrow();
-		if (currentHome == null || !config.displayHintArrows())
-		{
 			return;
 		}
 
-		if (distanceBetween(currentHome.getArea(), playerPos) > 0)
+		configManager.setConfiguration(group, MahoganyHomesConfig.HOME_KEY, currentHome.name());
+		configManager.setConfiguration(group, MahoganyHomesConfig.TIER_KEY, contractTier);
+	}
+
+	private void refreshTeleportItem(final WorldPoint playerPos)
+	{
+		final TeleportItem previous = teleportItem;
+		teleportItem = getRecommendedTeleport(playerPos);
+		if (teleportItem != previous)
 		{
-			client.setHintArrow(currentHome.getLocation());
+			queueDialogueUpdate();
+		}
+	}
+
+	private TeleportItem getRecommendedTeleport(final WorldPoint playerPos)
+	{
+		if (candidateTeleportItem == null || playerPos == null)
+		{
+			return null;
+		}
+
+		final WorldArea targetArea;
+		if (currentHome != null)
+		{
+			targetArea = currentHome.getArea();
+		}
+		else if (currentContractor != null && config.postContractGuidance())
+		{
+			targetArea = currentContractor.getArea();
 		}
 		else
 		{
-			// We are really close to house, only display a hint arrow if we are done.
-			if (getCompletedCount() != 0)
-			{
-				return;
-			}
+			return null;
+		}
 
-			final Optional<NPC> npc = client.getNpcs().stream().filter(n -> n.getId() == currentHome.getNpcId()).findFirst();
-			if (npc.isPresent())
-			{
-				client.setHintArrow(npc.get());
-				return;
-			}
+		final int distanceToTarget = distanceBetween(targetArea, playerPos);
 
-			// Couldn't find the NPC, find the closest ladder to player
-			WorldPoint location = null;
-			int distance = Integer.MAX_VALUE;
-			for (final GameObject obj : laddersToMark)
+		// Only highlight if the player is not at the target AND teleporting saves distance
+		if (distanceToTarget > 10 && (distanceToTarget - candidateTeleportItem.getDistance() > 10))
+		{
+			return candidateTeleportItem;
+		}
+		return null;
+	}
+
+	void refreshHintArrow(final WorldPoint playerPos)
+	{
+		if (!config.displayHintArrows() || playerPos == null)
+		{
+			clearGuidanceHintArrow();
+			return;
+		}
+
+		if (currentHome != null)
+		{
+			if (distanceBetween(currentHome.getArea(), playerPos) > 0)
 			{
-				// Ensure ladder isn't in a nearby home.
-				if (distanceBetween(currentHome.getArea(), obj.getWorldLocation()) > 0)
+				final WorldPoint target = currentHome.getLocation();
+				if (!target.equals(lastHintArrowPoint) || lastHintArrowNpc != null)
 				{
-					continue;
+					client.setHintArrow(target);
+					lastHintArrowPoint = target;
+					lastHintArrowNpc = null;
+				}
+			}
+			else
+			{
+				// We are really close to house, only display a hint arrow if we are done.
+				if (getCompletedCount() != 0)
+				{
+					clearGuidanceHintArrow();
+					return;
 				}
 
-				int diff = obj.getWorldLocation().distanceTo(client.getLocalPlayer().getWorldLocation());
-				if (diff < distance)
+				final Optional<NPC> npc = client.getNpcs().stream().filter(n -> n.getId() == currentHome.getNpcId()).findFirst();
+				if (npc.isPresent())
 				{
-					distance = diff;
-					location = obj.getWorldLocation();
+					if (npc.get() != lastHintArrowNpc)
+					{
+						client.setHintArrow(npc.get());
+						lastHintArrowNpc = npc.get();
+						lastHintArrowPoint = null;
+					}
+					return;
+				}
+
+				// Couldn't find the NPC, find the closest ladder to player
+				WorldPoint location = null;
+				int distance = Integer.MAX_VALUE;
+				for (final GameObject obj : laddersToMark)
+				{
+					// Ensure ladder isn't in a nearby home.
+					if (distanceBetween(currentHome.getArea(), obj.getWorldLocation()) > 0)
+					{
+						continue;
+					}
+
+					final int diff = obj.getWorldLocation().distanceTo(playerPos);
+					if (diff < distance)
+					{
+						distance = diff;
+						location = obj.getWorldLocation();
+					}
+				}
+
+				if (location != null && (!location.equals(lastHintArrowPoint) || lastHintArrowNpc != null))
+				{
+					client.setHintArrow(location);
+					lastHintArrowPoint = location;
+					lastHintArrowNpc = null;
 				}
 			}
-
-			if (location != null)
+		}
+		else if (currentContractor != null && config.postContractGuidance())
+		{
+			if (contractorNpc != null)
 			{
-				client.setHintArrow(location);
+				if (contractorNpc != lastHintArrowNpc)
+				{
+					client.setHintArrow(contractorNpc);
+					lastHintArrowNpc = contractorNpc;
+					lastHintArrowPoint = null;
+				}
 			}
+			else
+			{
+				final WorldPoint target = currentContractor.getLocation();
+				if (!target.equals(lastHintArrowPoint) || lastHintArrowNpc != null)
+				{
+					client.setHintArrow(target);
+					lastHintArrowPoint = target;
+					lastHintArrowNpc = null;
+				}
+			}
+		}
+		else
+		{
+			clearGuidanceHintArrow();
 		}
 	}
 
@@ -780,30 +1374,17 @@ public class MahoganyHomesPlugin extends Plugin
 			.collect(Collectors.toSet());
 	}
 
-	private void refreshTeleportItem(final WorldPoint playerPos)
-	{
-		if (currentHome == null || teleportItem == null || !config.highlightTeleports())
-		{
-			return;
-		}
-
-		if (distanceBetween(currentHome.getArea(), playerPos) - teleportItem.Distance < 10)
-		{
-			teleportItem = null;
-		}
-	}
-
 	private int getTierByText(final String tierText)
 	{
-		switch (tierText)
+		switch (tierText.toLowerCase(Locale.ROOT))
 		{
-			case "Beginner":
+			case "beginner":
 				return 1;
-			case "Novice":
+			case "novice":
 				return 2;
-			case "Adept":
+			case "adept":
 				return 3;
-			case "Expert":
+			case "expert":
 				return 4;
 			default:
 				return -1;
@@ -819,36 +1400,36 @@ public class MahoganyHomesPlugin extends Plugin
 			return;
 		}
 
-		ItemContainer inventoryContainer = client.getItemContainer(InventoryID.INVENTORY.getId());
+		final ItemContainer inventoryContainer = client.getItemContainer(InventoryID.INVENTORY.getId());
 		if (inventoryContainer == null)
 		{
 			return;
 		}
-        int plankId = PLANK_IDS.get(contractTier - 1);
-		int num_planks = inventoryContainer.count(plankId);
-        if (inventoryContainer.contains(ItemID.PLANK_SACK))
-        {
-            num_planks += countPlankSackVarb(plankId);
-        }
-		this.numPlanksInInventory = num_planks;
-		this.numSteelBarsInInventory = inventoryContainer.count(ItemID.STEEL_BAR);;
+		final int plankId = PLANK_IDS.get(contractTier - 1);
+		int numPlanks = inventoryContainer.count(plankId);
+		if (inventoryContainer.contains(ItemID.PLANK_SACK))
+		{
+			numPlanks += countPlankSackVarb(plankId);
+		}
+		this.numPlanksInInventory = numPlanks;
+		this.numSteelBarsInInventory = inventoryContainer.count(ItemID.STEEL_BAR);
 	}
 
-    int countPlankSackVarb(int plankID)
-    {
-        switch (plankID)
-        {
-            case ItemID.PLANK:
-                return client.getVarbitValue(VarbitID.PLANK_SACK_PLAIN);
-            case ItemID.OAK_PLANK:
-                return client.getVarbitValue(VarbitID.PLANK_SACK_OAK);
-            case ItemID.TEAK_PLANK:
-                return client.getVarbitValue(VarbitID.PLANK_SACK_TEAK);
-            case ItemID.MAHOGANY_PLANK:
-                return client.getVarbitValue(VarbitID.PLANK_SACK_MAHOGANY);
-        }
-        return 0;
-    }
+	int countPlankSackVarb(final int plankID)
+	{
+		switch (plankID)
+		{
+			case ItemID.PLANK:
+				return client.getVarbitValue(VarbitID.PLANK_SACK_PLAIN);
+			case ItemID.OAK_PLANK:
+				return client.getVarbitValue(VarbitID.PLANK_SACK_OAK);
+			case ItemID.TEAK_PLANK:
+				return client.getVarbitValue(VarbitID.PLANK_SACK_TEAK);
+			case ItemID.MAHOGANY_PLANK:
+				return client.getVarbitValue(VarbitID.PLANK_SACK_MAHOGANY);
+		}
+		return 0;
+	}
 
 	void setShortestPath(final WorldPoint start, final WorldPoint target)
 	{
@@ -859,5 +1440,55 @@ public class MahoganyHomesPlugin extends Plugin
 			data.put("target", target);
 			eventBus.post(new PluginMessage("shortestpath", "path", data));
 		}
+	}
+
+	@Subscribe
+	public void onScriptCallbackEvent(final ScriptCallbackEvent event)
+	{
+		if ("spellbookSort".equals(event.getEventName()))
+		{
+			// Recheck on the next game tick, after the script and Spellbook plugin finish filtering.
+			teleportInputsChanged = true;
+		}
+	}
+
+	@Subscribe
+	public void onWidgetLoaded(final WidgetLoaded event)
+	{
+		if (event.getGroupId() == InterfaceID.CHATMENU || event.getGroupId() == InterfaceID.MENU)
+		{
+			queueDialogueUpdate();
+		}
+	}
+
+	private void queueDialogueUpdate()
+	{
+		if (!running)
+		{
+			return;
+		}
+		clientThread.invoke(() ->
+		{
+			final int generation = dialogueGeneration;
+			if (!running || pendingDialogueGeneration == generation)
+			{
+				return;
+			}
+			pendingDialogueGeneration = generation;
+			// Options are populated by scripts after WidgetLoaded. Update once at tick end.
+			clientThread.invokeAtTickEnd(() ->
+			{
+				if (!running || generation != dialogueGeneration)
+				{
+					return;
+				}
+				pendingDialogueGeneration = -1;
+				final boolean active = !isPluginTimedOut();
+				final String tier = active && currentHome == null && config.highlightContractorTiers() ? getTargetTierName() : null;
+				final String destination = active && config.highlightTeleports() && teleportItem != null
+					&& (currentHome != null || currentContractor != null) ? teleportItem.getDestinationHint() : null;
+				dialogueHighlighter.refresh(tier, destination, config.highlightTeleportsColor());
+			});
+		});
 	}
 }
