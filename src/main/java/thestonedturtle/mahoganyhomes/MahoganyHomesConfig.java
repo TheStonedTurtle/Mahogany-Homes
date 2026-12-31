@@ -42,6 +42,9 @@ public interface MahoganyHomesConfig extends Config
 	String HINT_ARROW_KEY = "displayHintArrows";
 	String SESSION_TIMEOUT_KEY = "sessionTimeout";
 	String SHORTEST_PATH_KEY = "shortestPath";
+	String MISSING_MATERIALS_ROUTE_KEY = "missingMaterialsRoute";
+	String MISSING_MATERIALS_COUNTS_KEY = "missingMaterialsCounts";
+	String MISSING_MATERIALS_BANK_VIEW_KEY = "missingMaterialsBankView";
 
 	@ConfigItem(
 		keyName = WORLD_MAP_KEY,
@@ -84,6 +87,53 @@ public interface MahoganyHomesConfig extends Config
 			position = 3
 	)
 	default boolean useShortestPath()
+	{
+		return false;
+	}
+
+	@ConfigSection(
+		name = "Missing Material Options",
+		description = "Settings for when you have, or could have, too few materials for your contract",
+		position = 50
+	)
+	String missingMaterialsSection = "missingMaterialsSection";
+
+	@ConfigItem(
+		keyName = MISSING_MATERIALS_ROUTE_KEY,
+		name = "Route to Bank (Shortest Path)",
+		description = "While you're missing materials, the 'Shortest Path' plugin leads to the best bank on the way, then to the assigned house.<br/>" +
+			"The hint arrow also points to the bank once it's nearby, if 'Display Hint Arrows' is enabled.<br/>" +
+			"'Use 'Shortest Path' plugin' above must be enabled for this to work",
+		position = 51,
+		section = missingMaterialsSection
+	)
+	default boolean missingMaterialsRoute()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+		keyName = MISSING_MATERIALS_COUNTS_KEY,
+		name = "Show Material Counts",
+		description = "Shows how many of each required material you have in the text overlay, colored by whether it's enough.<br/>" +
+			"'Display Required Materials' must be enabled for this to work",
+		position = 52,
+		section = missingMaterialsSection
+	)
+	default boolean missingMaterialsCounts()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+		keyName = MISSING_MATERIALS_BANK_VIEW_KEY,
+		name = "Bank Materials View",
+		description = "While you're missing materials, your bank and group storage open with your contract's materials at the top, and how many more to take.<br/>" +
+			"View all items, or search, to leave this view",
+		position = 53,
+		section = missingMaterialsSection
+	)
+	default boolean missingMaterialsBankView()
 	{
 		return false;
 	}

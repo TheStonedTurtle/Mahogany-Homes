@@ -1,13 +1,16 @@
 package thestonedturtle.mahoganyhomes;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.inject.Provides;
 import java.awt.image.BufferedImage;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -26,6 +29,7 @@ import net.runelite.api.InventoryID;
 import net.runelite.api.ItemContainer;
 import net.runelite.api.ItemID;
 import net.runelite.api.NPC;
+import net.runelite.api.ScriptID;
 import net.runelite.api.coords.WorldArea;
 import net.runelite.api.coords.WorldPoint;
 import net.runelite.api.events.ChatMessage;
@@ -34,8 +38,12 @@ import net.runelite.api.events.GameObjectSpawned;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.GameTick;
 import net.runelite.api.events.ItemContainerChanged;
+import net.runelite.api.events.MenuOptionClicked;
+import net.runelite.api.events.ScriptPostFired;
+import net.runelite.api.events.ScriptPreFired;
 import net.runelite.api.events.UsernameChanged;
 import net.runelite.api.events.VarbitChanged;
+import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.widgets.ComponentID;
 import net.runelite.api.widgets.Widget;
@@ -47,7 +55,9 @@ import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.events.OverlayMenuClicked;
 import net.runelite.client.events.PluginMessage;
 import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginDependency;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.banktags.BankTagsPlugin;
 import net.runelite.client.ui.overlay.OverlayManager;
 import net.runelite.client.ui.overlay.worldmap.WorldMapPointManager;
 import net.runelite.client.util.ImageUtil;
@@ -57,6 +67,7 @@ import net.runelite.client.util.Text;
 @PluginDescriptor(
 	name = "Mahogany Homes"
 )
+@PluginDependency(BankTagsPlugin.class)
 public class MahoganyHomesPlugin extends Plugin
 {
 	@VisibleForTesting
@@ -67,7 +78,17 @@ public class MahoganyHomesPlugin extends Plugin
 	private static final Pattern CONTRACT_ASSIGNED = Pattern.compile("(\\w*) Contract: Go see [\\w\\s,-]*\\.");
 	private static final Pattern REQUEST_CONTACT_TIER = Pattern.compile("Could I have an? (\\w*) contract please\\?");
 
+	private static final String SHORTEST_PATH_NAMESPACE = "shortestpath";
+
 	private static final List<Integer> PLANK_IDS = Arrays.asList(ItemID.PLANK, ItemID.OAK_PLANK, ItemID.TEAK_PLANK, ItemID.MAHOGANY_PLANK);
+	private static final List<String> TIER_NAMES = Arrays.asList("Beginner", "Novice", "Adept", "Expert");
+
+	// Any further and the hint arrow only shows a direction, which misleads when the route there is a teleport
+	private static final int BANK_ARROW_DISTANCE = 64;
+
+	// [clientscript,shared_bank_init] and [proc,shared_bank_setsize], which ScriptID doesn't have
+	private static final int GROUP_STORAGE_INIT = 5264;
+	private static final int GROUP_STORAGE_SET_SIZE = 5270;
 
 	@Getter
 	@Inject
@@ -93,6 +114,12 @@ public class MahoganyHomesPlugin extends Plugin
 
 	@Inject
 	private TeleportItemOverlay teleportItemOverlay;
+
+	@Inject
+	private MaterialsBankOverlay materialsBankOverlay;
+
+	@Inject
+	private MaterialsBankView bankView;
 
 	@Inject
 	private WorldMapPointManager worldMapPointManager;
@@ -131,9 +158,27 @@ public class MahoganyHomesPlugin extends Plugin
 	private int numPlanksInInventory = 0;
 	@Getter
 	private int numSteelBarsInInventory = 0;
+	// The part of numPlanksInInventory that is inside the plank sack
+	private int numPlanksInSack = 0;
+
+	// What the current home still needs, once we've been there to see it
+	private RequiredMaterials remainingMaterials;
+	/**
+	 * How many more of each material of the contract's tier to take to be sure of having enough, by item id. Those there
+	 * are already enough of have 0, and it's empty without an active contract.
+	 */
+	@Getter
+	private Map<Integer, Integer> materialsToTake = Collections.emptyMap();
+	private ContractRouter router;
+	private boolean buildingGroupStorage;
+	// Planks and steel bars held when last checked, to notice restocking
+	private int lastSupplyCount = 0;
+	// The account the current contract belongs to, or -1 if none has logged in yet
+	private long contractAccount = -1;
 
 	// Used to auto disable plugin if nothing has changed recently.
-	private Instant lastChanged;
+	@VisibleForTesting
+	Instant lastChanged;
 	private int lastCompletedCount = -1;
 
 	@Getter
@@ -146,9 +191,14 @@ public class MahoganyHomesPlugin extends Plugin
 	@Override
 	public void startUp()
 	{
+		router = new ContractRouter(
+			(name, data) -> eventBus.post(new PluginMessage(SHORTEST_PATH_NAMESPACE, name, data)),
+			Suppliers.memoize(BankTile::load)::get,
+			bank -> bank.isUnlocked(client));
 		overlayManager.add(textOverlay);
 		overlayManager.add(highlightOverlay);
 		overlayManager.add(teleportItemOverlay);
+		overlayManager.add(materialsBankOverlay);
 		if (client.getGameState() == GameState.LOGGED_IN)
 		{
 			clientThread.invoke(this::loadFromConfig);
@@ -165,6 +215,8 @@ public class MahoganyHomesPlugin extends Plugin
 		overlayManager.remove(textOverlay);
 		overlayManager.remove(highlightOverlay);
 		overlayManager.remove(teleportItemOverlay);
+		overlayManager.remove(materialsBankOverlay);
+		clientThread.invoke(this::closeBankView);
 		worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
 		client.clearHintArrow();
 		varbMap.clear();
@@ -179,6 +231,12 @@ public class MahoganyHomesPlugin extends Plugin
 		contractTier = 0;
 		numPlanksInInventory = 0;
 		numSteelBarsInInventory = 0;
+		numPlanksInSack = 0;
+		remainingMaterials = null;
+		materialsToTake = Collections.emptyMap();
+		router.reset();
+		lastSupplyCount = 0;
+		contractAccount = -1;
 		wasTimedOut = false;
 	}
 
@@ -210,14 +268,70 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			pluginTimeoutDuration = Duration.ofMinutes(config.sessionTimeout());
 		}
-		else if (c.getKey().equals(MahoganyHomesConfig.SHORTEST_PATH_KEY))
+		else if (c.getKey().equals(MahoganyHomesConfig.SHORTEST_PATH_KEY)
+			|| c.getKey().equals(MahoganyHomesConfig.MISSING_MATERIALS_ROUTE_KEY))
 		{
-
-			if (config.useShortestPath() && currentHome != null && client.getLocalPlayer() != null)
+			clientThread.invoke(() ->
 			{
-				setShortestPath(client.getLocalPlayer().getWorldLocation(), currentHome.getLocation());
-			}
+				router.reset();
+				showRouteHome();
+			});
 		}
+		else if (c.getKey().equals(MahoganyHomesConfig.MISSING_MATERIALS_BANK_VIEW_KEY))
+		{
+			clientThread.invoke(() ->
+			{
+				closeBankView();
+				if (isInterfaceOpen(InterfaceID.Bankmain.UNIVERSE))
+				{
+					openBankView();
+				}
+				else if (isInterfaceOpen(InterfaceID.SharedBank.UNIVERSE))
+				{
+					openGroupStorageView();
+				}
+				if (bankView.isOpen())
+				{
+					bankView.rebuild();
+				}
+			});
+		}
+	}
+
+	private void closeBankView()
+	{
+		if (bankView.isOpen())
+		{
+			bankView.close();
+			bankView.rebuild();
+		}
+	}
+
+	private void openBankView()
+	{
+		if (!config.missingMaterialsBankView())
+		{
+			return;
+		}
+		updateResourcesInInventory();
+		if (isMissingMaterials())
+		{
+			bankView.openBank(getBankTitle(), materialsToTake.keySet());
+		}
+	}
+
+	private void openGroupStorageView()
+	{
+		if (config.missingMaterialsBankView() && isMissingMaterials())
+		{
+			bankView.openGroupStorage(getBankTitle(), materialsToTake.keySet());
+		}
+	}
+
+	private boolean isMissingMaterials()
+	{
+		refreshMissingMaterials();
+		return materialsToTake.values().stream().anyMatch(amount -> amount > 0);
 	}
 
 	@Subscribe
@@ -285,6 +399,7 @@ public class MahoganyHomesPlugin extends Plugin
 			// Remove worldPoint and clear hint arrow when plugin times out
 			worldMapPointManager.removeIf(MahoganyHomesWorldPoint.class::isInstance);
 			client.clearHintArrow();
+			router.reset();
 			wasTimedOut = true;
 		}
 
@@ -298,6 +413,8 @@ public class MahoganyHomesPlugin extends Plugin
 	@Subscribe
 	public void onGameTick(GameTick t)
 	{
+		checkForAccountChange();
+
 		if (contractTier == 0 || currentHome == null)
 		{
 			checkForContractTierDialog();
@@ -307,6 +424,7 @@ public class MahoganyHomesPlugin extends Plugin
 
 		if (currentHome == null)
 		{
+			refreshMissingMaterials();
 			return;
 		}
 
@@ -326,16 +444,15 @@ public class MahoganyHomesPlugin extends Plugin
 			{
 				if (wasTimedOut)
 				{
-					// Refreshes hint arrow and world map icon if necessary
-					setCurrentHome(currentHome);
-					updateVarbMap();
-					wasTimedOut = false;
+					resumeAfterTimeout();
 				}
 
 				lastCompletedCount = completed;
 				lastChanged = Instant.now();
 			}
 		}
+
+		checkForRestocking();
 
 		// The plugin automatically disables after 5 minutes of inactivity.
 		if (isPluginTimedOut())
@@ -347,13 +464,194 @@ public class MahoganyHomesPlugin extends Plugin
 				client.clearHintArrow();
 			}
 			wasTimedOut = true;
+			refreshMissingMaterials();
 			return;
 		}
 
 		WorldPoint playerLocation = client.getLocalPlayer().getWorldLocation();
 
-		refreshHintArrow(playerLocation);
 		refreshTeleportItem(playerLocation);
+		refreshRemainingMaterials(playerLocation);
+		refreshShortestPath(playerLocation);
+		refreshMissingMaterials();
+		// After the route, so the arrow points to the same place
+		refreshHintArrow(playerLocation);
+	}
+
+	// After Bank Tags, which opens the tab it remembers and sets its own title, and plugins that do the same through it
+	@Subscribe(priority = -2)
+	public void onScriptPreFired(ScriptPreFired event)
+	{
+		switch (event.getScriptId())
+		{
+			case ScriptID.BANKMAIN_INIT:
+				bankView.close();
+				openBankView();
+				break;
+			case GROUP_STORAGE_INIT:
+				bankView.close();
+				openGroupStorageView();
+				break;
+			case ScriptID.BANKMAIN_BUILD:
+				bankView.onBuilding();
+				break;
+			case ScriptID.GROUP_IRONMAN_STORAGE_BUILD:
+				bankView.onBuilding();
+				buildingGroupStorage = true;
+				break;
+			case ScriptID.BANKMAIN_FINISHBUILDING:
+				bankView.arrangeBank();
+				break;
+			case GROUP_STORAGE_SET_SIZE:
+				// This also runs by itself when the window is resized
+				if (buildingGroupStorage)
+				{
+					buildingGroupStorage = false;
+					bankView.arrangeGroupStorage();
+				}
+				break;
+		}
+	}
+
+	// After other plugins, which can change the result of the search script
+	@Subscribe(priority = -2)
+	public void onScriptPostFired(ScriptPostFired event)
+	{
+		if (event.getScriptId() == ScriptID.BANKMAIN_SEARCHING)
+		{
+			bankView.setSearching(client.getIntStack()[client.getIntStackSize() - 1] == 1);
+		}
+	}
+
+	@Subscribe(priority = -2)
+	public void onMenuOptionClicked(MenuOptionClicked event)
+	{
+		// The other tabs are noticed as the bank is built
+		if (event.getMenuOption().equals("View all items"))
+		{
+			bankView.close();
+		}
+	}
+
+	boolean isBankViewOpen()
+	{
+		return bankView.isOpen();
+	}
+
+	private void refreshMissingMaterials()
+	{
+		materialsToTake = calculateMaterialsToTake();
+	}
+
+	private Map<Integer, Integer> calculateMaterialsToTake()
+	{
+		final RequiredMaterials required = getRequiredMaterials();
+		if (required == null || !isUsingMissingMaterials() || client.getLocalPlayer() == null || isPluginTimedOut()
+			|| isHomeUnread(client.getLocalPlayer().getWorldLocation()))
+		{
+			return Collections.emptyMap();
+		}
+
+		final Map<Integer, Integer> materials = new LinkedHashMap<>();
+		materials.put(PLANK_IDS.get(contractTier - 1), Math.max(0, required.MaxPlanks - numPlanksInInventory));
+		materials.put(ItemID.STEEL_BAR, Math.max(0, required.MaxSteelBars - numSteelBarsInInventory));
+		return materials;
+	}
+
+	private String getBankTitle()
+	{
+		return contractTier == 0 ? "" : "Mahogany Homes: " + TIER_NAMES.get(contractTier - 1) + " Contract";
+	}
+
+	@Subscribe
+	public void onPluginMessage(PluginMessage event)
+	{
+		if (!SHORTEST_PATH_NAMESPACE.equals(event.getNamespace()) || event.getData() == null)
+		{
+			return;
+		}
+
+		if ("result".equals(event.getName()))
+		{
+			router.onResult(event.getData());
+		}
+		else if ("currentTarget".equals(event.getName()))
+		{
+			router.onCurrentTarget(event.getData());
+		}
+	}
+
+	/** Whether the player is short on supplies and being led to a bank for them. */
+	boolean isRestocking()
+	{
+		return router.isRestocking() && !isHomeUnread(client.getLocalPlayer().getWorldLocation());
+	}
+
+	/** Whether the player is in the home but it isn't clear what it needs, as when it was finished before logging in. */
+	private boolean isHomeUnread(final WorldPoint playerPos)
+	{
+		return remainingMaterials == null && distanceBetween(currentHome.getArea(), playerPos) <= 0;
+	}
+
+	/** Whether any of the missing material options is on. */
+	private boolean isUsingMissingMaterials()
+	{
+		return (config.missingMaterialsRoute() && config.useShortestPath()) || config.missingMaterialsCounts()
+			|| config.missingMaterialsBankView();
+	}
+
+	// Drops the previous account's contract when another one logs in
+	private void checkForAccountChange()
+	{
+		final long account = client.getAccountHash();
+		if (account == contractAccount)
+		{
+			return;
+		}
+
+		if (contractAccount != -1 && currentHome != null && isUsingMissingMaterials())
+		{
+			setCurrentHome(null);
+			loadFromConfig();
+		}
+		contractAccount = account;
+	}
+
+	// Gathering supplies counts as activity while they're short, or a long trip for them would time out the plugin
+	// before it can lead to the home
+	private void checkForRestocking()
+	{
+		if (contractTier == 0 || !isUsingMissingMaterials())
+		{
+			return;
+		}
+
+		updateResourcesInInventory();
+		final int supplyCount = numPlanksInInventory + numSteelBarsInInventory;
+		if (supplyCount == lastSupplyCount)
+		{
+			return;
+		}
+
+		lastSupplyCount = supplyCount;
+		lastChanged = Instant.now();
+		if (wasTimedOut)
+		{
+			resumeAfterTimeout();
+		}
+	}
+
+	private void resumeAfterTimeout()
+	{
+		if (!config.missingMaterialsRoute())
+		{
+			// Shows the route to the home again
+			router.reset();
+		}
+		// Refreshes hint arrow and world map icon if necessary
+		showCurrentHome(currentHome);
+		updateVarbMap();
+		wasTimedOut = false;
 	}
 
 	@Subscribe
@@ -491,6 +789,13 @@ public class MahoganyHomesPlugin extends Plugin
 
 	private void setCurrentHome(final Home h)
 	{
+		remainingMaterials = null;
+		router.reset();
+		showCurrentHome(h);
+	}
+
+	private void showCurrentHome(final Home h)
+	{
 		currentHome = h;
 		client.clearHintArrow();
 		lastChanged = Instant.now();
@@ -504,6 +809,7 @@ public class MahoganyHomesPlugin extends Plugin
 			teleportItem = null;
 			numPlanksInInventory = 0;
 			numSteelBarsInInventory = 0;
+			numPlanksInSack = 0;
 			return;
 		}
 
@@ -513,11 +819,7 @@ public class MahoganyHomesPlugin extends Plugin
 			worldMapPointManager.add(new MahoganyHomesWorldPoint(h.getLocation(), this));
 		}
 
-		if (config.useShortestPath() && client.getLocalPlayer() != null)
-		{
-			WorldPoint playerWp = client.getLocalPlayer().getWorldLocation();
-			setShortestPath(playerWp, h.getLocation());
-		}
+		showRouteHome();
 
 		if (config.displayHintArrows() && client.getLocalPlayer() != null)
 		{
@@ -638,6 +940,16 @@ public class MahoganyHomesPlugin extends Plugin
 		client.clearHintArrow();
 		if (currentHome == null || !config.displayHintArrows())
 		{
+			return;
+		}
+
+		if (isRestocking())
+		{
+			final WorldPoint bank = router.getBank();
+			if (bank != null && bank.distanceTo2D(playerPos) <= BANK_ARROW_DISTANCE)
+			{
+				client.setHintArrow(bank);
+			}
 			return;
 		}
 
@@ -816,22 +1128,25 @@ public class MahoganyHomesPlugin extends Plugin
 		{
 			this.numPlanksInInventory = 0;
 			this.numSteelBarsInInventory = 0;
+			this.numPlanksInSack = 0;
 			return;
 		}
 
 		ItemContainer inventoryContainer = client.getItemContainer(InventoryID.INVENTORY.getId());
+		if (isUsingMissingMaterials() && isInterfaceOpen(InterfaceID.SharedBank.UNIVERSE))
+		{
+			// Items taken from group storage only reach the inventory once it's saved
+			final ItemContainer unsaved = client.getItemContainer(InventoryID.GROUP_STORAGE_INV.getId());
+			inventoryContainer = unsaved != null ? unsaved : inventoryContainer;
+		}
 		if (inventoryContainer == null)
 		{
 			return;
 		}
-        int plankId = PLANK_IDS.get(contractTier - 1);
-		int num_planks = inventoryContainer.count(plankId);
-        if (inventoryContainer.contains(ItemID.PLANK_SACK))
-        {
-            num_planks += countPlankSackVarb(plankId);
-        }
-		this.numPlanksInInventory = num_planks;
-		this.numSteelBarsInInventory = inventoryContainer.count(ItemID.STEEL_BAR);;
+		final int plankId = PLANK_IDS.get(contractTier - 1);
+		this.numPlanksInSack = inventoryContainer.contains(ItemID.PLANK_SACK) ? countPlankSackVarb(plankId) : 0;
+		this.numPlanksInInventory = inventoryContainer.count(plankId) + this.numPlanksInSack;
+		this.numSteelBarsInInventory = inventoryContainer.count(ItemID.STEEL_BAR);
 	}
 
     int countPlankSackVarb(int plankID)
@@ -850,14 +1165,97 @@ public class MahoganyHomesPlugin extends Plugin
         return 0;
     }
 
-	void setShortestPath(final WorldPoint start, final WorldPoint target)
+	// The hotspots only tell us what a home needs while we're in it, so remember it for trips to the bank
+	private void refreshRemainingMaterials(final WorldPoint playerPos)
 	{
-		if (config.useShortestPath() && start != null && target != null)
+		if (distanceBetween(currentHome.getArea(), playerPos) > 0)
 		{
-			Map<String, Object> data = new HashMap<>();
-			data.put("start", start);
-			data.put("target", target);
-			eventBus.post(new PluginMessage("shortestpath", "path", data));
+			return;
 		}
+
+		// Without any task left either everything is done or the hotspots haven't loaded yet
+		if (remainingMaterials != null || getCompletedCount() > 0)
+		{
+			remainingMaterials = currentHome.getHotspotObjects().getRequiredMaterialsForVarbs(getRepairableVarbs());
+		}
+	}
+
+	/** The materials the current contract still needs, or null if that isn't known. */
+	RequiredMaterials getRequiredMaterials()
+	{
+		if (currentHome == null || contractTier == 0)
+		{
+			return null;
+		}
+		return remainingMaterials != null && isUsingMissingMaterials() ? remainingMaterials
+			: currentHome.getRequiredMaterialsByTier().getByTier(contractTier);
+	}
+
+	/** Shows the route to the home at once. One that may go to a bank waits for the next game tick. */
+	private void showRouteHome()
+	{
+		if (!config.missingMaterialsRoute() && currentHome != null && client.getLocalPlayer() != null)
+		{
+			refreshShortestPath(client.getLocalPlayer().getWorldLocation());
+		}
+	}
+
+	private void refreshShortestPath(final WorldPoint playerPos)
+	{
+		if (!config.useShortestPath())
+		{
+			return;
+		}
+
+		List<Map<Integer, Integer>> needed = Collections.emptyList();
+		if (config.missingMaterialsRoute() && contractTier > 0)
+		{
+			if (client.getItemContainer(InventoryID.INVENTORY.getId()) == null)
+			{
+				// Still logging in, so we can't tell what they have
+				return;
+			}
+			if (isHomeUnread(playerPos))
+			{
+				return;
+			}
+			updateResourcesInInventory();
+			needed = getNeededItems(getRequiredMaterials(), PLANK_IDS.get(contractTier - 1), numPlanksInInventory,
+				numPlanksInSack, numSteelBarsInInventory);
+		}
+
+		router.update(currentHome.getLocation(), needed, playerPos,
+			isInterfaceOpen(InterfaceID.Bankmain.UNIVERSE) || isInterfaceOpen(InterfaceID.SharedBank.UNIVERSE));
+	}
+
+	private boolean isInterfaceOpen(final int componentId)
+	{
+		final Widget widget = client.getWidget(componentId);
+		return widget != null && !widget.isHidden();
+	}
+
+	/**
+	 * What the inventory must hold to be sure of having enough materials, each a map of item id to quantity, or empty
+	 * if it already does. Planks in the plank sack are taken off, since Shortest Path can't see those.
+	 */
+	@VisibleForTesting
+	static List<Map<Integer, Integer>> getNeededItems(final RequiredMaterials required, final int plankId,
+		final int planks, final int planksInSack, final int steelBars)
+	{
+		if (required == null || (planks >= required.MaxPlanks && steelBars >= required.MaxSteelBars))
+		{
+			return Collections.emptyList();
+		}
+
+		final List<Map<Integer, Integer>> needed = new ArrayList<>();
+		if (required.MaxPlanks > planksInSack)
+		{
+			needed.add(Collections.singletonMap(plankId, required.MaxPlanks - planksInSack));
+		}
+		if (required.MaxSteelBars > 0)
+		{
+			needed.add(Collections.singletonMap(ItemID.STEEL_BAR, required.MaxSteelBars));
+		}
+		return needed;
 	}
 }
