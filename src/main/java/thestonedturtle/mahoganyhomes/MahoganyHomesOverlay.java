@@ -31,7 +31,6 @@ import javax.inject.Inject;
 import static net.runelite.api.MenuAction.RUNELITE_OVERLAY;
 import static net.runelite.api.MenuAction.RUNELITE_OVERLAY_CONFIG;
 import net.runelite.api.Player;
-import net.runelite.client.ui.FontManager;
 import net.runelite.client.ui.overlay.OverlayLayer;
 import static net.runelite.client.ui.overlay.OverlayManager.OPTION_CONFIGURE;
 import net.runelite.client.ui.overlay.OverlayMenuEntry;
@@ -77,41 +76,48 @@ class MahoganyHomesOverlay extends OverlayPanel
 		{
 			return;
 		}
-		LineComponent.LineComponentBuilder line = LineComponent.builder();
-
+		final String material;
 		if (min == max)
 		{
 			String plural = min > 1 ? "s" : "";
-			line = line.left(String.format("%d %s%s", min, type, plural));
+			material = String.format("%d %s%s", min, type, plural);
 		}
 		else
 		{
 			// Always pluralize by adding an "s"
-			line = line.left(String.format("%d - %d %ss", min, max, type));
+			material = String.format("%d - %d %ss", min, max, type);
 		}
 
-		// If asked for, add a colored symbol on the right depicting if
-		// the player has enough supplies.
-		if (config.checkSupplies())
+		if (!config.checkSupplies() && !config.missingMaterialsCounts())
 		{
-			if (have >= max)
-			{
-				line = line.right(UNICODE_CHECK_MARK).rightColor(Color.GREEN);
-			}
-			else if (have >= min)
-			{
-				// Player has between max and min, so it's not
-				// certain if they have enough.
-				line = line.right("?").rightColor(Color.YELLOW);
-			}
-			else
-			{
-				line = line.right(UNICODE_BALLOT_X).rightColor(Color.RED);
-			}
-			// Ensure font used to render symbols properly across platforms.
-			line = line.rightFont(FontManager.getDefaultFont());
+			addLine(material);
+			return;
 		}
-		panelComponent.getChildren().add(line.build());
+
+		// Show the number the player has and a symbol on the right,
+		// if asked for, colored by whether that's enough.
+		final String symbol;
+		final Color color;
+		if (have >= max)
+		{
+			symbol = UNICODE_CHECK_MARK;
+			color = Color.GREEN;
+		}
+		else if (have >= min)
+		{
+			// Player has between max and min, so it's not
+			// certain if they have enough.
+			symbol = "?";
+			color = Color.YELLOW;
+		}
+		else
+		{
+			symbol = UNICODE_BALLOT_X;
+			color = Color.RED;
+		}
+		panelComponent.getChildren().add(new MaterialLineComponent(material,
+			config.missingMaterialsCounts() ? Integer.toString(have) : "",
+			config.checkSupplies() ? symbol : "", color));
 	}
 
 	// Adds lines to the panel describing the materials required.
@@ -147,7 +153,7 @@ class MahoganyHomesOverlay extends OverlayPanel
 				{
 					addLine("");
 
-					addRequiredMaterials(home.getRequiredMaterialsByTier().getByTier(plugin.getContractTier()));
+					addRequiredMaterials(plugin.getRequiredMaterials());
 				}
 
 				if (config.worldMapIcon())
